@@ -156,4 +156,4 @@ npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-cry
 ## 开源许可与致谢
 
 - 本项目源码基于 [MIT License](./LICENSE) 开源。
-- 构建产物中打包再分发的第三方开源组件（包括 TradingView `lightweight-charts` Apache-2.0 等）完整许可全文与署名声明见 [NOTICE.charts.md](./NOTICE.charts.md)、[LICENSE.trading-agent](./LICENSE.trading-agent) 及构建生成的 `lib/third-party.txt`。
+- 构建产物中打包再分发的第三方开源组件（包括 TradingView `lightweight-charts` Apache-2.0 等）及参考实现的完整许可全文与署名声明见 [NOTICE.charts.md](./NOTICE.charts.md) 及构建生成的 `lib/third-party.txt`。
