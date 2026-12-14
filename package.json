@@ -4,7 +4,7 @@
   "type": "module",
   "license": "MIT",
   "author": "roomfull",
-  "description": "币圈助手｜现货与永续行情、SMC 结构、多因子评分、策略回测、实盘复盘与本人确认交易",
+  "description": "在 DSH 侧栏与对话中看盘、量化研究与安全拟单：免登录直连现货/永续实时流、SMC 聪明钱结构、四维评分与本机 SQLite 历史回测，内置 19 个对话工具与本人确认交易护栏",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
