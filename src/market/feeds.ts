@@ -1,0 +1,764 @@
+import { venueFor } from '../shared/orders'
+import { displayRules, readRules, type Gateway } from '../host/rules'
+import WebSocket from 'ws'
+import { market, period, symbol, pct, msg, type Market, type Ticker, type Dict } from '../shared/model'
+import { parseBars, type Bar } from './analysis'
+import type { Store } from '../host/store'
+
+export const spotBase = 'https://data-api.binance.vision',
+  umBase = 'https://fapi.binance.com'
+const roots = { spot: spotBase + '/api/v3', um: umBase + '/fapi/v1' }
+const minute = 60000
+
+export function responseError(code: number) {
+  return code === 451
+    ? 'HTTP 451 · 当前网络或地区不支持该端点'
+    : code === 429 || code === 418
+      ? '请求受限，等待恢复'
+      : '行情接口 HTTP ' + code
+}
+
+export async function http(url: string) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(9500) })
+  if (!res.ok)
+    throw Object.assign(Error(responseError(res.status)), {
+      status: res.status,
+      delay: +(res.headers.get('retry-after') || 60),
+    })
+  const result = (await res.json()) as any
+  if (result?.code < 0) throw Error('币安未返回该交易对数据 ' + result.code)
+  return result
+}
+
+class Socket {
+  ws?: WebSocket
+  timer?: NodeJS.Timeout
+  idle?: NodeJS.Timeout
+  done = false
+  backoff = 1200
+  last = 0
+  constructor(
+    private url: string,
+    private streams: string[],
+    private onData: (packet: any) => void,
+  ) {
+    this.start()
+  }
+  start() {
+    if (this.done) return
+    const ws = (this.ws = new WebSocket(this.url, { handshakeTimeout: 9000, maxPayload: 8 * 1024 * 1024 }))
+    ws.on('open', () => {
+      if (this.streams.length) ws.send(JSON.stringify({ method: 'SUBSCRIBE', params: this.streams, id: 1 }))
+      this.timer = setTimeout(() => ws.terminate(), 23 * 3600_000)
+      const connected = Date.now()
+      this.idle = setInterval(() => {
+        if (Date.now() - Math.max(this.last, connected) > 90000) ws.terminate()
+      }, 30000)
+    })
+    ws.on('message', (data) => {
+      try {
+        const event = JSON.parse(data.toString())
+        if (event.error || event.code) {
+          ws.terminate()
+          return
+        }
+        if (Object.hasOwn(event, 'result')) return
+        this.last = Date.now()
+        this.backoff = 1200
+        this.onData(event.data ?? event)
+      } catch {
+        /* ignore malformed or partial frames */
+      }
+    })
+    ws.on('error', () => ws.terminate())
+    ws.on('close', () => {
+      clearInterval(this.idle)
+      clearTimeout(this.timer)
+      this.last = 0
+      if (!this.done) {
+        this.timer = setTimeout(() => this.start(), this.backoff + Math.random() * 400)
+        this.backoff = Math.min(60000, this.backoff * 2)
+      }
+    })
+  }
+  close() {
+    this.done = true
+    clearInterval(this.idle)
+    clearTimeout(this.timer)
+    this.ws?.terminate()
+  }
+}
+
+type Minute = { ts: number; price: number; volume: number }
+export function movements(list: Minute[], now = Date.now()) {
+  const a = list.at(-1)
+  const out: Dict = {}
+  if (!a || a.ts < now - minute * 2.2) return out
+  for (const n of [1, 5, 15]) {
+    const old = list.find((b) => b.ts === a.ts - minute * n)
+    if (old) out['p' + n] = pct(a.price, old.price)
+    const window = list.filter((x) => x.ts > a.ts - 2 * n * minute)
+    if (window.length === 2 * n) {
+      const sum = (arr: Minute[]) => arr.reduce((s, b) => s + b.volume, 0)
+      const previous = sum(window.slice(0, n))
+      if (previous > 0) out['v' + n] = sum(window.slice(n)) / previous
+    }
+  }
+  return out
+}
+
+export function rank(rows: Dict[], v: Dict) {
+  const sort = ['change', 'volume', 'p1', 'p5', 'p15', 'v1', 'v5', 'v15', 'oiChange', 'symbol'].includes(
+    v.sort,
+  )
+    ? v.sort
+    : 'volume'
+  const filter = String(v.q || '')
+    .trim()
+    .toUpperCase()
+  const matches = rows.filter(
+    (r) => r.symbol.includes(filter) && r.volume >= Number(v.minVolume || 0) && (!v.favorites || r.favorite),
+  )
+  const covered = matches.filter((r) => r[sort] != null)
+  const sorted = covered.sort(
+    (a, b) => (v.asc ? -1 : 1) * (sort === 'symbol' ? a.symbol.localeCompare(b.symbol) : b[sort] - a[sort]),
+  )
+  return {
+    rows: Number.isSafeInteger(v.limit) && v.limit > 0 ? sorted.slice(0, v.limit) : sorted,
+    covered: covered.length,
+    total: matches.length,
+    up: matches.filter((r) => r.change > 0).length,
+    down: matches.filter((r) => r.change < 0).length,
+  }
+}
+
+export function updateQuote(events: Map<string, any>, pair: string, e: Dict) {
+  if (e.s !== pair) return
+  if (e.c) events.set('tick', { lastPrice: e.c, priceChangePercent: e.P, ts: e.E })
+  if (e.e === 'markPriceUpdate' && Number.isFinite(+e.p) && +e.p > 0 && +e.E >= (events.get('mark')?.ts ?? 0))
+    events.set('mark', { markPrice: e.p, lastFundingRate: e.r, nextFundingTime: e.T, ts: e.E })
+}
+
+type Cache = { until: number; promise: Promise<any> }
+type Detail = { socket: Socket; at: number; events: Map<string, any> }
+
+export class Feeds {
+  private cache = new Map<string, Cache>()
+  private bgBlocked = new Map<string, { until: number; reason: string }>()
+  private sockets: Record<Market, Socket[]> = { spot: [], um: [] }
+  private started: Record<Market, boolean> = { spot: false, um: false }
+  private quotes: Record<Market, Map<string, string>> = { spot: new Map(), um: new Map() }
+  private tick: Record<Market, Map<string, Ticker>> = { spot: new Map(), um: new Map() }
+  private minutes = new Map<string, Minute[]>()
+  private oi = new Map<string, { ts: number; value: number }[]>()
+  private details = new Map<string, Detail>()
+  private marks = new Map<string, Dict>()
+  private latestTicker = { spot: 0, um: 0 }
+  private eligible: Record<Market, Set<string> | undefined> = { spot: undefined, um: undefined }
+  private updated = { spot: 0, um: 0 }
+  private timer?: NodeJS.Timeout
+  private universe = { spot: '', um: '' }
+  private queue: string[] = []
+  private cycleStart = 0
+  private batchSize = 3
+  private nextScan = 0
+  private scanning = false
+  private done = false
+  readonly errors = { spot: '', um: '' }
+  constructor(
+    private store: Store,
+    private getData = http,
+  ) {}
+  async get(url: string, ttl = 3000, background = false) {
+    const host = new URL(url).host,
+      now = Date.now(),
+      entry = this.cache.get(url)
+    if (entry && entry.until > now) return entry.promise
+    if (background) {
+      const block = this.bgBlocked.get(host)
+      if (block && block.until > now) throw Error(block.reason)
+    }
+    const promise = this.getData(url).catch((e: any) => {
+      this.cache.delete(url)
+      if ([451, 429, 418].includes(e.status))
+        this.bgBlocked.set(host, {
+          until: Date.now() + (e.status === 451 ? 120000 : (e.delay || 30) * 1000),
+          reason: msg(e),
+        })
+      throw e
+    })
+    this.cache.set(url, { until: now + ttl, promise })
+    if (this.cache.size > 600) for (const [k, val] of this.cache) if (val.until < now) this.cache.delete(k)
+    return promise
+  }
+  private ensureDetailSlot() {
+    if (this.details.size < 15) return
+    let oldestKey = ''
+    let oldestAt = Infinity
+    for (const [k, d] of this.details) {
+      if (d.at < oldestAt) {
+        oldestAt = d.at
+        oldestKey = k
+      }
+    }
+    if (oldestKey) {
+      this.details.get(oldestKey)?.socket.close()
+      this.details.delete(oldestKey)
+    }
+  }
+  async info(m: Market, background = false) {
+    const data = await this.get(roots[m] + '/exchangeInfo', 900000, background)
+    return (data.symbols as Dict[]).filter(
+      (x) => (x.status ?? x.contractStatus) === 'TRADING' && (m === 'spot' || x.contractType === 'PERPETUAL'),
+    )
+  }
+  private addMinute(k: string, item: Minute) {
+    const list = this.minutes.get(k) ?? []
+    if (list.at(-1)?.ts === item.ts) list.pop()
+    if (!list.length || list.at(-1)!.ts < item.ts) list.push(item)
+    this.minutes.set(k, list.slice(-32))
+  }
+  private base(m: Market, kind = 'market') {
+    return m === 'spot' ? 'wss://data-stream.binance.vision/ws' : 'wss://fstream.binance.com/' + kind + '/ws'
+  }
+  private addTicker(m: Market, r: any) {
+    const s = r.symbol ?? r.s,
+      p = +(r.lastPrice ?? r.c),
+      ts = +(r.closeTime ?? r.E)
+    if (!p || !ts || (this.tick[m].get(s)?.ts ?? 0) > ts) return
+    this.tick[m].set(s, {
+      symbol: s,
+      price: p,
+      volume: +(r.quoteVolume ?? r.q),
+      change: Number(r.priceChangePercent ?? r.P ?? pct(p, +r.o) ?? 0),
+      high: +(r.highPrice ?? r.h),
+      low: +(r.lowPrice ?? r.l),
+      ts,
+    })
+  }
+  private listen(m: Market) {
+    this.sockets[m].push(
+      new Socket(this.base(m), ['!miniTicker@arr'], (batch) => {
+        if (!Array.isArray(batch)) return
+        for (const r of batch) {
+          if (!r.s || !(this.eligible[m]?.has(r.s) ?? (m === 'spot' || /^[^_]+USDT$/.test(r.s)))) continue
+          this.addTicker(m, r)
+          this.latestTicker[m] = Math.max(this.latestTicker[m], +r.E || 0)
+        }
+      }),
+    )
+    if (m === 'um')
+      this.sockets.um.push(
+        new Socket(this.base(m), ['!markPrice@arr@1s'], (batch) => {
+          if (!Array.isArray(batch)) return
+          for (const r of batch)
+            if (r.s && r.e === 'markPriceUpdate' && +r.p > 0)
+              this.marks.set(r.s, {
+                symbol: r.s,
+                markPrice: r.p,
+                indexPrice: r.i,
+                lastFundingRate: r.r,
+                nextFundingTime: r.T,
+                time: r.E,
+              })
+        }),
+      )
+  }
+  currentMark(s: string) {
+    const mark = this.marks.get(s)
+    return mark && Math.abs(Date.now() - mark.time) < 12000 ? mark : undefined
+  }
+  async liveQuote(s: string) {
+    await this.start('um')
+    return { ticker: this.item('um', s), mark: this.currentMark(s) }
+  }
+  async refresh(m: Market, background = false) {
+    try {
+      const [symbols, rows] = await Promise.all([
+        this.info(m, background),
+        this.get(roots[m] + '/ticker/24hr', 14000, background),
+      ])
+      if (this.done) return
+      const eligible = (this.eligible[m] = new Set<string>(symbols.map((r) => r.symbol)))
+      this.quotes[m] = new Map(symbols.map((r) => [r.symbol, r.quoteAsset]))
+      for (const r of rows) if (eligible.has(r.symbol)) this.addTicker(m, r)
+      for (const key of this.tick[m].keys()) if (!eligible.has(key)) this.tick[m].delete(key)
+      const pairs = symbols
+        .filter((r) => r.quoteAsset === 'USDT')
+        .map((r) => r.symbol)
+        .sort()
+      this.updated[m] = Date.now()
+      this.errors[m] = ''
+      if (!this.started[m] || this.universe[m] === pairs.join()) return
+      this.universe[m] = pairs.join()
+      this.sockets[m].splice(m === 'um' ? 2 : 1).forEach((x) => x.close())
+      const feed = (e: any) => {
+        if (e.k?.x) this.addMinute(m + e.s, { ts: e.k.t, price: +e.k.c, volume: +e.k.q })
+      }
+      for (let i = 0; i < pairs.length; i += 150)
+        this.sockets[m].push(
+          new Socket(
+            this.base(m),
+            pairs.slice(i, i + 150).map((s) => s.toLowerCase() + '@kline_1m'),
+            feed,
+          ),
+        )
+    } catch (e) {
+      this.errors[m] = msg(e)
+      throw e
+    }
+  }
+  async start(m: Market) {
+    if (this.started[m]) return
+    this.started[m] = true
+    this.listen(m)
+    this.refreshing[m] = Date.now()
+    if (!this.timer) this.timer = setInterval(() => this.maintain(), 1000)
+    for (const r of this.store.db
+      .prepare('SELECT * FROM samples WHERE market=? AND ts>? ORDER BY ts')
+      .all(m, Date.now() - 32 * minute)) {
+      const k = m + r.symbol
+      this.addMinute(k, { ts: Number(r.ts), price: Number(r.price), volume: Number(r.volume) })
+    }
+    await this.refresh(m).catch(() => {})
+  }
+  private saved = 0
+  private refreshing = { spot: 0, um: 0 }
+  private maintain() {
+    const now = Date.now()
+    for (const [k, d] of this.details)
+      if (now - d.at > 25000) {
+        d.socket.close()
+        this.details.delete(k)
+      }
+    for (const m of ['spot', 'um'] as const) {
+      if (!this.started[m]) continue
+      const healthy = this.sockets[m].length > 0 && this.sockets[m].every((s) => now - s.last < 45000)
+      if (now - this.refreshing[m] > (this.errors[m] ? 60000 : healthy ? 120000 : 15000)) {
+        this.refreshing[m] = now
+        void this.refresh(m, true).catch(() => {})
+      }
+      if (now - this.saved >= minute) {
+        const groups = new Map<number, Dict[]>()
+        for (const s of this.tick[m].keys()) {
+          const a = this.minutes.get(m + s)?.at(-1)
+          if (!a || a.ts < now - 3 * minute) continue
+          const batch = groups.get(a.ts) ?? []
+          batch.push({ ...a, symbol: s })
+          groups.set(a.ts, batch)
+        }
+        for (const [ts, rows] of groups) this.store.samples(m, ts, rows)
+      }
+    }
+    if (now - this.saved >= minute) this.saved = now
+    if (
+      this.started.um &&
+      !this.errors.um &&
+      this.updated.um &&
+      !this.scanning &&
+      this.tick.um.size &&
+      now >= this.nextScan
+    )
+      void this.scanOI()
+  }
+  private async scanOI() {
+    this.scanning = true
+    try {
+      const fav = this.store.get<string[]>('watch', [])
+      if (!this.queue.length) {
+        this.cycleStart = Date.now()
+        this.queue = [...this.tick.um.values()]
+          .filter((r) => r.symbol.endsWith('USDT'))
+          .sort(
+            (a, b) =>
+              Number(fav.includes('um:' + b.symbol)) - Number(fav.includes('um:' + a.symbol)) ||
+              b.volume - a.volume,
+          )
+          .map((r) => r.symbol)
+        this.batchSize = Math.max(1, Math.ceil(this.queue.length / 235))
+      }
+      const batch = this.queue.splice(0, this.batchSize)
+      await Promise.all(
+        batch.map(async (s) => {
+          if (this.done) return
+          try {
+            const r = await this.get(
+              umBase + '/fapi/v1/openInterest?symbol=' + encodeURIComponent(s),
+              45000,
+              true,
+            )
+            const list = (this.oi.get(s) || []).filter((x) => x.ts > r.time - 8 * minute)
+            list.push({ ts: +r.time, value: +r.openInterest })
+            this.oi.set(s, list)
+          } catch (e: any) {
+            const delay = e?.status === 451 ? 120000 : e?.delay ? e.delay * 1000 : 15000
+            this.nextScan = Math.max(this.nextScan, Date.now() + delay)
+          }
+        }),
+      )
+      if (!this.queue.length) this.nextScan = Math.max(this.nextScan, this.cycleStart + 300000)
+    } finally {
+      this.scanning = false
+    }
+  }
+  item(m: Market, s: string) {
+    const r = this.tick[m].get(s)
+    if (!r || (!this.eligible[m] && Math.abs(Date.now() - r.ts) > 45000)) return null
+    const data: Dict = { ...r, ...movements(this.minutes.get(m + s) ?? []) }
+    const list = this.oi.get(s) || [],
+      cur = list.at(-1),
+      before = list.findLast((x) => x.ts <= (cur?.ts ?? 0) - 280000)
+    if (m === 'um') data.mark = this.currentMark(s)
+    if (m === 'um' && cur && Date.now() - cur.ts < 370000) {
+      data.oi = cur.value
+      data.oiTime = cur.ts
+      if (before && cur.ts - before.ts < 365000) data.oiChange = pct(cur.value, before.value)
+    }
+    return data
+  }
+  async overview(v: Dict) {
+    const m = market(v.market)
+    await this.start(m)
+    if (!this.updated[m] && !this.errors[m]) await this.refresh(m).catch(() => {})
+    if (!this.updated[m] && !this.latestTicker[m] && !v.stream) {
+      for (let i = 0; i < 30 && !this.latestTicker[m] && !this.done; i++)
+        await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    const watch = this.store.get<string[]>('watch', [
+      'spot:BTCUSDT',
+      'spot:ETHUSDT',
+      'um:BTCUSDT',
+      'um:ETHUSDT',
+    ])
+    const all = v.quote === 'all' || v.favorites || !!String(v.q || '').trim()
+    const rows = [...this.tick[m].keys()]
+      .filter((s) => all || (this.quotes[m].has(s) ? this.quotes[m].get(s) === 'USDT' : s.endsWith('USDT')))
+      .map((s) => this.item(m, s))
+      .filter((r): r is Dict => !!r)
+      .map((r) => ({
+        ...r,
+        quote: this.quotes[m].get(r.symbol),
+        favorite: watch.includes(m + ':' + r.symbol),
+      }))
+    return {
+      ...rank(rows, v),
+      watch,
+      bench: ['BTCUSDT', 'ETHUSDT'].map((s) => this.item(m, s)).filter(Boolean),
+      error: this.errors[m],
+      partial: !!this.errors[m] && !!this.latestTicker[m],
+      asOf: Math.max(this.updated[m], this.latestTicker[m]),
+      live: Date.now() - (this.sockets[m][0]?.last || 0) < 12000,
+    }
+  }
+  private detail(m: Market, s: string, i: string, mark = false) {
+    const key = [m, s, i, mark].join(':')
+    if (!this.details.has(key) && !this.done) {
+      this.ensureDetailSlot()
+      const name = s.toLowerCase()
+      const events = new Map<string, any>()
+      const socket = new Socket(
+        this.base(m),
+        [
+          name + (mark ? '@markPriceKline_' : '@kline_') + i,
+          name + '@aggTrade',
+          ...(m === 'um' ? [name + '@markPrice@1s'] : []),
+        ],
+        (e) => {
+          if (e.k) {
+            const k = e.k
+            events.set('kTime', Date.now())
+            events.set('k', parseBars([[k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, 0, 0, k.Q]])[0])
+          }
+          if (e.p && e.e === 'markPriceUpdate') events.set('mark', e)
+          if (e.e === 'aggTrade') events.set('trade', e)
+        },
+      )
+      this.details.set(key, { at: Date.now(), events, socket })
+    }
+    const d = this.details.get(key)
+    if (d) d.at = Date.now()
+    return d
+  }
+  async chart(v: Dict) {
+    const m = market(v.market),
+      s = symbol(v.symbol),
+      i = period(v.interval || '15m'),
+      mark = m === 'um' && !!v.mark
+    const end = v.end ? Number(v.end) : undefined
+    const path =
+      roots[m] +
+      (mark ? '/markPriceKlines' : '/klines') +
+      '?symbol=' +
+      encodeURIComponent(s) +
+      '&interval=' +
+      i +
+      '&limit=500' +
+      (end ? '&endTime=' + end : '')
+    const prev = this.details.get([m, s, i, mark].join(':'))
+    const raw = await this.get(
+      path,
+      end ? 600000 : prev && Date.now() - prev.socket.last < 5000 ? 15000 : 4000,
+    )
+    const bars = parseBars(raw)
+    if (!bars.length) throw Error('无可用 K 线')
+    const d = !end && v.stream ? this.detail(m, s, i, mark) : undefined
+    const k = (d && Date.now() - (d.events.get('kTime') || 0) < 8000 ? d.events.get('k') : undefined) as
+      Bar | undefined
+    if (k && k.time >= bars.at(-1)!.time) {
+      if (k.time === bars.at(-1)!.time) bars[bars.length - 1] = k
+      else if (k.time * 1000 === bars.at(-1)!.end + 1) bars.push(k)
+      else this.cache.delete(path)
+    }
+    return { bars, live: !!k, mark: d?.events.get('mark')?.p }
+  }
+  private async publicData(m: string, path: string, args: Dict, ttl: number, api: Gateway, method: string) {
+    const root = m === 'cm' ? 'https://dapi.binance.com/dapi/v1' : roots[market(m)]
+    const url = root + '/' + path + (Object.keys(args).length ? '?' + new URLSearchParams(args) : '')
+    try {
+      return await this.get(url, ttl)
+    } catch (e) {
+      if (!api.account) throw e
+      const key = 'fallback:' + url
+      const prev = this.fallback.get(key)
+      if (prev && Date.now() - prev.ts < ttl) return prev.data
+      const data = api.read(venueFor(m) + '.' + method, args).catch((err) => {
+        if (this.fallback.get(key)?.data === data) this.fallback.delete(key)
+        throw err
+      })
+      this.fallback.set(key, { ts: Date.now(), data })
+      if (this.fallback.size > 90) this.fallback.delete(this.fallback.keys().next().value!)
+      return data
+    }
+  }
+  private fallback = new Map<string, { ts: number; data: Promise<any> }>()
+  async preview(m: string, pair: string, api: Gateway) {
+    const spot = m === 'spot'
+    const result = await this.publicData(
+      m,
+      'exchangeInfo',
+      {},
+      300000,
+      api,
+      spot ? 'exchangeInfo' : 'exchangeInformation',
+    )
+    const { s, f } = readRules(result, pair)
+    return { ...displayRules(venueFor(m), pair, s, f), account: '', preview: true }
+  }
+  async pairs(m: string, api: Gateway) {
+    const spot = m === 'spot'
+    const [info, ticks] = await Promise.all([
+      this.publicData(m, 'exchangeInfo', {}, 300000, api, spot ? 'exchangeInfo' : 'exchangeInformation'),
+      this.publicData(
+        m,
+        'ticker/24hr',
+        {},
+        12000,
+        api,
+        spot ? 'ticker24hr' : 'ticker24hrPriceChangeStatistics',
+      ).catch(() => []),
+    ])
+    const t = new Map<string, Dict>(Array.isArray(ticks) ? ticks.map((r: Dict) => [r.symbol, r]) : [])
+    return info.symbols
+      .filter((x: Dict) => (x.status ?? x.contractStatus) === 'TRADING' && x.isSpotTradingAllowed !== false)
+      .map((x: Dict) => {
+        const r = t.get(x.symbol)
+        return {
+          symbol: x.symbol,
+          quote: x.quoteAsset,
+          base: x.baseAsset,
+          price: r?.lastPrice,
+          change: r?.priceChangePercent == null ? null : +r.priceChangePercent,
+          volume: m === 'cm' ? Number(r?.volume) * Number(x.contractSize) : Number(r?.quoteVolume),
+        }
+      })
+      .sort((a: Dict, b: Dict) => (b.volume || 0) - (a.volume || 0))
+  }
+  async tape(m: 'spot' | 'um' | 'cm', pair: string, api: Gateway) {
+    if (!this.timer && !this.done) this.timer = setInterval(() => this.maintain(), 1000)
+    const key = m + ':' + pair + ':depth',
+      spot = m === 'spot',
+      cm = m === 'cm'
+    const stream = (
+      id: string,
+      kind: string,
+      topics: string[],
+      on: (x: Dict, events: Map<string, any>) => void,
+    ) => {
+      if (!this.done && !this.details.has(id)) {
+        this.ensureDetailSlot()
+        const events = new Map<string, any>()
+        const socket = new Socket(
+          cm ? 'wss://dstream.binance.com/ws' : this.base(m, kind),
+          topics.map((t) => pair.toLowerCase() + '@' + t),
+          (e) => on(e, events),
+        )
+        this.details.set(id, { socket, events, at: Date.now() })
+      }
+      const d = this.details.get(id)
+      if (d) d.at = Date.now()
+      return d?.events
+    }
+    const depth = stream(key, 'public', ['depth20'], (e, events) => {
+      const bids = e.bids ?? e.b,
+        asks = e.asks ?? e.a
+      if (Array.isArray(bids) && bids.length && Array.isArray(asks) && asks.length)
+        events.set('book', { bids, asks, T: e.T || e.E || Date.now() })
+    })?.get('book')
+    const quotes = stream(
+      key + ':quote',
+      'market',
+      spot ? ['ticker'] : ['ticker', 'markPrice@1s'],
+      (e, events) => updateQuote(events, pair, e),
+    )
+    const fresh = (ts: number) => Math.abs(Date.now() - ts) < 5000
+    const start = Date.now()
+    const [d, r, f] = await Promise.all([
+      fresh(depth?.T)
+        ? depth
+        : this.publicData(
+            m,
+            'depth',
+            { symbol: pair, limit: 20 },
+            1900,
+            api,
+            spot ? 'depth' : 'orderBook',
+          ).then((x) => {
+            if (!x.T) {
+              const k = 'asOf'
+              x[k] ??= start
+            }
+            return x
+          }),
+      fresh(quotes?.get('tick')?.ts)
+        ? quotes!.get('tick')
+        : this.publicData(
+            m,
+            'ticker/24hr',
+            { symbol: pair },
+            5000,
+            api,
+            spot ? 'ticker24hr' : 'ticker24hrPriceChangeStatistics',
+          ).catch(() => null),
+      spot
+        ? null
+        : fresh(quotes?.get('mark')?.ts)
+          ? quotes!.get('mark')
+          : this.publicData(
+              m,
+              'premiumIndex',
+              { symbol: pair },
+              6000,
+              api,
+              cm ? 'indexPriceAndMarkPrice' : 'markPrice',
+            ).catch(() => null),
+    ])
+    const one = (x: any) => (Array.isArray(x) ? x.find((t) => t.symbol === pair) : x)
+    const tick = one(r),
+      mark = one(f)
+    return {
+      symbol: pair,
+      bids: d.bids,
+      asks: d.asks,
+      ts: d.T ?? d.asOf,
+      last: tick?.lastPrice,
+      change: tick?.priceChangePercent == null ? null : +tick.priceChangePercent,
+      mark: mark?.markPrice,
+      rate: mark?.lastFundingRate,
+      next: mark?.nextFundingTime,
+    }
+  }
+  async book(v: Dict) {
+    const m = market(v.market),
+      pair = symbol(v.symbol),
+      s = encodeURIComponent(pair)
+    const key = m + ':' + s + ':depth'
+    if (!this.details.has(key) && !this.done) {
+      this.ensureDetailSlot()
+      const events = new Map<string, any>()
+      const socket = new Socket(this.base(m, 'public'), [pair.toLowerCase() + '@depth20'], (e) => {
+        const bids = e.bids ?? e.b,
+          asks = e.asks ?? e.a
+        if (Array.isArray(asks) && asks.length && Array.isArray(bids) && bids.length)
+          events.set('book', { bids, asks, T: e.T || Date.now() })
+      })
+      this.details.set(key, { socket, events, at: Date.now() })
+    }
+    const d = this.details.get(key)
+    if (d) d.at = Date.now()
+    const live = d?.events.get('book')
+    const fresh = !!live && Math.abs(Date.now() - live.T) < 4000
+    const [depth, trades] = await Promise.all([
+      fresh ? live : this.get(roots[m] + '/depth?symbol=' + s + '&limit=20', 2200),
+      this.get(roots[m] + '/trades?symbol=' + s + '&limit=20', 2500),
+    ])
+    const buys = trades
+      .filter((r: any) => !r.isBuyerMaker)
+      .reduce((n: number, r: any) => n + Number(r.qty), 0)
+    return {
+      live: fresh,
+      bids: depth.bids,
+      asks: depth.asks,
+      spread: Number(depth.asks[0]?.[0]) - Number(depth.bids[0]?.[0]),
+      buys,
+      sells: trades.reduce((n: number, r: any) => n + Number(r.qty), 0) - buys,
+      trades: [...trades].reverse(),
+      asOf: depth.T || trades.at(-1)?.time,
+    }
+  }
+  async derivatives(v: Dict) {
+    const pair = symbol(v.symbol)
+    const s = encodeURIComponent(pair)
+    void this.start('um')
+    const paths: Dict = {
+      premium: '/fapi/v1/premiumIndex',
+      oi: '/fapi/v1/openInterest',
+      funding: '/fapi/v1/fundingRate',
+      oiHist: '/futures/data/openInterestHist',
+      global: '/futures/data/globalLongShortAccountRatio',
+      accounts: '/futures/data/topLongShortAccountRatio',
+      positions: '/futures/data/topLongShortPositionRatio',
+      taker: '/futures/data/takerlongshortRatio',
+      future: '/fapi/v1/ticker/price',
+      spot: '/ticker/price',
+    }
+    const data: Dict = { errors: {} }
+    await Promise.all(
+      Object.entries(paths).map(async ([k, p]) => {
+        try {
+          data[k] = await this.get(
+            (k === 'spot' ? roots.spot : umBase) +
+              p +
+              '?symbol=' +
+              s +
+              (p.startsWith('/futures') ? '&period=5m&limit=12' : k === 'funding' ? '&limit=8' : ''),
+            p.startsWith('/futures') || k === 'funding' ? 60000 : 12000,
+          )
+        } catch (e) {
+          data.errors[k] = msg(e)
+        }
+      }),
+    )
+    if (!data.premium && !this.currentMark(pair)) {
+      for (let i = 0; i < 25 && !this.currentMark(pair) && !this.done; i++)
+        await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    if (this.currentMark(pair)) {
+      data.premium = this.currentMark(pair)
+      data.source = 'markPriceUpdate'
+      delete data.errors.premium
+    }
+    const tick = this.item('um', pair)
+    if (!data.future && tick && Math.abs(Date.now() - tick.ts) < 15000) data.future = tick
+    if (data.spot?.price && data.future?.price) data.basis = pct(+data.future.price, +data.spot.price)
+    if (!data.premium && !data.oi && !data.oiHist) throw Error(data.errors.premium || '缺少合约数据')
+    return data
+  }
+  stop() {
+    this.done = true
+    clearInterval(this.timer)
+    Object.values(this.sockets)
+      .flat()
+      .forEach((w) => w.close())
+    this.details.forEach((d) => d.socket.close())
+  }
+}

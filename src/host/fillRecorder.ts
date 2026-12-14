@@ -1,0 +1,323 @@
+import WebSocket from 'ws'
+import type { BinanceMcp } from './mcp'
+import type { Research } from './research'
+import type { Store } from './store'
+import { accountRows, rows } from './rules'
+import { normalizeFill, type Fill, type Charge } from '../research/ledger'
+import { day } from '../research/history'
+import { requireOK } from '../research/rules'
+import { msg, type Dict } from '../shared/model'
+import { sanitizeMessage } from './catalog'
+export async function fillWindow(
+  read: (args: Dict) => Promise<Dict[]>,
+  pair: string,
+  from: number,
+  to: number,
+): Promise<Fill[]> {
+  const a = await read({ symbol: pair, startTime: from, endTime: to - 1, limit: 1000 })
+  if (a.length >= 1000) {
+    requireOK(to - from > 1, '同毫秒成交过多，请核对交易记录')
+    const mid = Math.floor((from + to) / 2)
+    return [...(await fillWindow(read, pair, from, mid)), ...(await fillWindow(read, pair, mid, to))]
+  }
+  const out: Fill[] = []
+  for (const r of a) {
+    const f = normalizeFill(r)
+    if (f && f.symbol === pair && f.time >= from && f.time < to) out.push(f)
+  }
+  return out
+}
+type Gap = { from: number; to: number; reason: string }
+function gapLabels(gaps: Gap[]) {
+  const date = (ms: number) => new Date(ms + 8 * 3600000).toISOString().slice(0, 10)
+  return gaps.map(({ from, to, reason }) => date(from) + ' 至 ' + date(to - 1) + ' · ' + reason)
+}
+export class FillRecorder {
+  private epoch = 0
+  private ws?: WebSocket
+  private timer?: NodeJS.Timeout
+  private renew?: NodeJS.Timeout
+  private lastAttempt = 0
+  private connected = ''
+  private syncing = false
+  private queued?: {
+    days?: number
+    range?: { from: number; to: number }
+    resolve: () => void
+    reject: (e: unknown) => void
+  }
+  private buffer: Fill[] = []
+  private flushTimer?: NodeJS.Timeout
+  private pairs = new Set<string>()
+  state: Dict = { stream: false }
+  constructor(
+    private api: BinanceMcp,
+    private research: Research,
+    private store: Store,
+    private paused: () => boolean,
+  ) {}
+  private valid(n: number) {
+    return (
+      n === this.epoch &&
+      this.connected &&
+      this.connected === this.api.account &&
+      this.api.ready &&
+      !this.paused()
+    )
+  }
+  start() {
+    if (this.connected === this.api.account && this.timer) return
+    this.stop()
+    this.connected = this.api.account
+    this.state.gaps = gapLabels(
+      this.store.get('gaps:fillCursor:' + this.store.ledgerAccount(this.connected), []),
+    )
+    const n = this.epoch
+    const tick = () => {
+      if (!this.valid(n)) {
+        this.ws?.terminate()
+        return
+      }
+      if (!this.ws && Date.now() - this.lastAttempt > 300000) void this.connect(n)
+      void this.sync()
+    }
+    this.timer = setInterval(tick, 120000)
+    this.timer.unref()
+    setImmediate(tick)
+  }
+  private async connect(n: number) {
+    this.lastAttempt = Date.now()
+    try {
+      const key = await this.api.userStream()
+      if (!this.valid(n)) return
+      const ws = (this.ws = new WebSocket('wss://fstream.binance.com/private/ws/' + key, {
+        handshakeTimeout: 12000,
+        maxPayload: 1024 * 1024,
+      }))
+      ws.on('open', () => {
+        if (this.valid(n)) this.state.stream = true
+        else ws.terminate()
+      })
+      ws.on('message', (data) => {
+        if (!this.valid(n)) {
+          ws.terminate()
+          return
+        }
+        try {
+          const e = JSON.parse(data.toString())
+          if (e.e === 'listenKeyExpired') {
+            ws.terminate()
+            return
+          }
+          const f = normalizeFill(e)
+          if (f) this.accept([f])
+        } catch {
+          /* An incomplete push will be reconciled by the read-only history. */
+        }
+      })
+      ws.on('error', () => ws.terminate())
+      ws.on('close', () => {
+        if (this.ws !== ws) return
+        this.ws = undefined
+        this.state.stream = false
+        clearInterval(this.renew)
+      })
+      this.renew = setInterval(async () => {
+        if (!this.valid(n)) {
+          ws.terminate()
+          return
+        }
+        try {
+          const renewed = await this.api.userStream(true)
+          if (renewed && renewed !== key) ws.terminate()
+        } catch {
+          ws.terminate()
+        }
+      }, 30 * 60000)
+      this.renew.unref()
+    } catch {
+      if (this.valid(n)) this.state.stream = false
+    }
+  }
+  accept(fills: Fill[]) {
+    if (!this.valid(this.epoch) || !fills.length) return
+    for (const f of fills) {
+      this.pairs.add(f.symbol)
+      this.buffer.push(f)
+    }
+    if (this.flushTimer) return
+    const n = this.epoch
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = undefined
+      if (!this.valid(n)) return
+      const batch = this.buffer.splice(0)
+      void this.research.quick('ingest', { fills: batch, charges: [] }).catch(() => {
+        if (this.valid(n)) this.state.error = '成交待对账补录'
+      })
+    }, 250)
+  }
+  async sync(days?: number, range?: { from: number; to: number }): Promise<void> {
+    const n = this.epoch
+    if (!this.valid(n)) return
+    const manual = !!range || !!days
+    if (this.syncing) {
+      if (!manual) return
+      return new Promise<void>((resolve, reject) => {
+        this.queued?.resolve()
+        this.queued = { days, range, resolve, reject }
+      })
+    }
+    this.syncing = true
+    this.state.syncing = true
+    const pending = this.pairs
+    this.pairs = new Set()
+    try {
+      const tag = 'fillCursor:' + this.store.ledgerAccount(this.connected),
+        now = Date.now(),
+        prev = this.store.get<Dict>(tag, {})
+      const end = Math.min(now, range?.to ?? now)
+      const start = range?.from ?? (days ? now - days * day : prev.time ? prev.time - 120000 : now - 7 * day)
+      if (manual) {
+        this.state.notice =
+          start < now - 90 * day
+            ? '所选起点早于约 90 天，超出币安资金流水接口保留期的时段仅能同步已知交易对成交'
+            : ''
+      }
+      const gaps: Gap[] = []
+      for (const gap of this.store.get<Gap[]>('gaps:' + tag, [])) {
+        if (gap.from < start) gaps.push({ ...gap, to: Math.min(gap.to, start) })
+        if (gap.to > end) gaps.push({ ...gap, from: Math.max(gap.from, end) })
+      }
+      let failed = ''
+      const assertCurrent = () => requireOK(this.valid(n), '授权已切换')
+      const read = async (name: string, args: Dict, keys: string[]) => {
+        assertCurrent()
+        const data = await this.api.read('futures_usds.' + name, args)
+        assertCurrent()
+        return rows(data, keys)
+      }
+      const positions = await accountRows(this.api, 'um', 'positions').catch((error) => {
+        assertCurrent()
+        gaps.push({ from: start, to: end, reason: sanitizeMessage(msg(error)) })
+        this.store.set('gaps:' + tag, gaps)
+        this.state.gaps = gapLabels(gaps)
+        throw error
+      })
+      assertCurrent()
+      const seeds = [...pending, ...positions.filter((p) => Number(p.positionAmt)).map((p) => p.symbol)]
+      let covered = prev.from && start <= prev.time ? Math.min(start, prev.from) : start
+      for (let from = start; from < end; from += 7 * day) {
+        const until = Math.min(from + 7 * day, end)
+        const symbols = new Set(seeds)
+        try {
+          const charges: Charge[] = []
+          const seenPages = new Set<string>()
+          for (let p = 1; p <= 1000; p++) {
+            const a = await read(
+              'getIncomeHistory',
+              { startTime: from, endTime: until - 1, limit: 1000, page: p },
+              ['income'],
+            )
+            if (a.length === 1000) {
+              const signature = JSON.stringify([a[0].tranId, a[0].time, a.at(-1)?.tranId, a.at(-1)?.time])
+              requireOK(!seenPages.has(signature), '资金流水重复分页，暂不可核实')
+              seenPages.add(signature)
+            }
+            for (const r of a) {
+              if (r.symbol) symbols.add(r.symbol)
+              if (r.incomeType !== 'FUNDING_FEE') continue
+              if (
+                r.tranId == null ||
+                !r.symbol ||
+                !Number.isFinite(+r.income) ||
+                !(+r.time >= from && +r.time < until)
+              )
+                continue
+              charges.push({
+                symbol: r.symbol,
+                id: [r.symbol, r.time, String(r.tranId)].join(':'),
+                income: +r.income,
+                time: +r.time,
+                asset: r.asset,
+              })
+            }
+            if (a.length < 1000) break
+            requireOK(p < 1000, '资金流水超出单次同步范围')
+          }
+          for (const pair of symbols) {
+            const fills = await fillWindow(
+              (args) => read('accountTradeList', args, ['trades']),
+              pair,
+              from,
+              until,
+            )
+            assertCurrent()
+            if (fills.length) await this.research.quick('ingest', { fills, charges: [] })
+          }
+          if (charges.length) await this.research.quick('ingest', { fills: [], charges })
+          assertCurrent()
+        } catch (e) {
+          assertCurrent()
+          failed = sanitizeMessage(msg(e))
+          for (const pair of symbols) this.pairs.add(pair)
+          gaps.push({ from, to: until, reason: failed })
+          covered = until
+        }
+      }
+      assertCurrent()
+      const anchor = {
+        time: now - 1,
+        from: covered,
+        positions: positions.map((p) => ({
+          symbol: p.symbol,
+          positionSide: p.positionSide,
+          positionAmt: p.positionAmt,
+        })),
+      }
+      // A present-day position cannot anchor a historical end date.
+      if (end === now && covered < now) {
+        await this.research.quick('ingest', { fills: [], charges: [], anchor })
+        assertCurrent()
+      }
+      if (!manual && covered < end) this.store.set(tag, { time: now, from: covered })
+      this.store.set('gaps:' + tag, gaps)
+      this.state.gaps = gapLabels(gaps)
+      this.state.last = now
+      this.state.error = failed
+    } catch (e) {
+      if (n === this.epoch) {
+        for (const pair of pending) this.pairs.add(pair)
+        this.state.error = sanitizeMessage(msg(e))
+      }
+    } finally {
+      if (n === this.epoch) {
+        this.syncing = false
+        this.state.syncing = false
+        const next = this.queued
+        if (next) {
+          this.queued = undefined
+          if (this.valid(n)) void this.sync(next.days, next.range).then(next.resolve, next.reject)
+          else next.resolve()
+        }
+      }
+    }
+  }
+  stop() {
+    this.epoch++
+    this.connected = ''
+    this.lastAttempt = 0
+    this.syncing = false
+    this.queued?.resolve()
+    this.queued = undefined
+    clearInterval(this.timer)
+    this.timer = undefined
+    clearInterval(this.renew)
+    clearTimeout(this.flushTimer)
+    this.flushTimer = undefined
+    this.buffer = []
+    this.pairs.clear()
+    this.state = { stream: false }
+    this.ws?.terminate()
+    this.ws = undefined
+  }
+}

@@ -1,0 +1,26 @@
+.work/
+node_modules/
+lib/
+dist/
+.env*
+.DS_Store
+
+# 本地调研、实测报告与内部验收归档（保留在本机，不纳入开源仓库）
+验收用例/
+Agentic子账户与主账户API实测-*.md
+DSH-OKX账户接入调研.md
+DSH-币安助手设计草案.md
+币安MCP原生工具实测-*.json
+币安助手-*.csv
+币安助手-*.md
+币安助手2.0-*.md
+插件限制审计-*.md
+插件限制逐项确认.md
+tests/cases-20261213.json
+scripts/acceptance-dashboard.py
+scripts/acceptance-report.py
+scripts/check-acceptance.cjs
+scripts/public-21.ts
+scripts/report-receipt.py
+scripts/try-mcp.mjs
+scripts/verify-batches.py

@@ -1,0 +1,8 @@
+{
+  "client_id": "https://roomfull.github.io/dsh-crypto-assistant/client-metadata.json",
+  "client_name": "DSH Crypto Assistant",
+  "redirect_uris": ["http://127.0.0.1:53782/callback"],
+  "grant_types": ["authorization_code"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}

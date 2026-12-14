@@ -1,0 +1,2147 @@
+[
+  {
+    "name": "futures_coin.cancelOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Symbol",
+          "example": "BTCUSD_200925"
+        },
+        "orderId": {
+          "type": "integer",
+          "description": "Order ID",
+          "format": "int64",
+          "example": 283194212
+        },
+        "origClientOrderId": {
+          "type": "string",
+          "description": "Client order ID",
+          "example": "myOrder1"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "additionalProperties": false
+    },
+    "description": "Cancel Order (TRADE)\nCancel an active order.\n\nNotes:\n- Either `orderId` or `origClientOrderId` must be sent."
+  },
+  {
+    "name": "futures_coin.currentAllOpenOrders",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Symbol. **After CM migration, an invalid `symbol` returns `-1121` (previously a silent `200`).**",
+          "example": "BTCUSD_200925"
+        },
+        "pair": {
+          "type": "string",
+          "description": "Pair",
+          "example": "BTCUSD"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Current All Open Orders (USER_DATA)\nGet all open orders on a symbol. **Careful** when accessing this with no symbol."
+  },
+  {
+    "name": "futures_coin.exchangeInformation",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Exchange Information\nCurrent exchange trading rules and symbol information"
+  },
+  {
+    "name": "futures_coin.getCurrentPositionMode",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Get Current Position Mode (USER_DATA)\nGet user's position mode (Hedge Mode or One-way Mode ) on ***EVERY symbol***"
+  },
+  {
+    "name": "futures_coin.indexPriceAndMarkPrice",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BTCUSD_PERP"
+        },
+        "pair": {
+          "type": "string",
+          "example": "BTCUSD"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Index Price and Mark Price\nQuery index price and mark price"
+  },
+  {
+    "name": "futures_coin.newOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Symbol",
+          "example": "BTCUSD_200925"
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "BUY",
+            "SELL"
+          ],
+          "example": "BUY"
+        },
+        "positionSide": {
+          "type": "string",
+          "description": "Default `BOTH` for One-way Mode ; `LONG` or `SHORT` for Hedge Mode. It must be sent in Hedge Mode.",
+          "enum": [
+            "BOTH",
+            "LONG",
+            "SHORT"
+          ],
+          "example": "BOTH"
+        },
+        "type": {
+          "type": "string",
+          "description": "**After CM migration, stop-type values (`STOP`, `STOP_MARKET`, `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`) are no longer accepted by this endpoint and will return `-4120`. Use the new `/dapi/v1/algoOrder` endpoint instead.**",
+          "enum": [
+            "LIMIT",
+            "MARKET",
+            "STOP",
+            "STOP_MARKET",
+            "TAKE_PROFIT",
+            "TAKE_PROFIT_MARKET",
+            "TRAILING_STOP_MARKET"
+          ],
+          "example": "LIMIT"
+        },
+        "reduceOnly": {
+          "type": "string",
+          "description": "\"true\" or \"false\". Cannot be sent in Hedge\nMode; cannot be sent with `closePosition`=`true`(Close-All)",
+          "enum": [
+            "true",
+            "false"
+          ],
+          "example": "TRUE"
+        },
+        "quantity": {
+          "type": "number",
+          "description": "quantity measured by contract number, Cannot be sent with `closePosition`=`true`",
+          "format": "float",
+          "example": 1
+        },
+        "price": {
+          "type": "number",
+          "description": "Order price",
+          "format": "float",
+          "example": 1
+        },
+        "newClientOrderId": {
+          "type": "string",
+          "description": "A unique id among open orders. Automatically generated if\nnot sent. Can only be string following the rule:\n`^[\\.A-Z\\:/a-z0-9_-]{1,36}$`",
+          "example": "1"
+        },
+        "stopPrice": {
+          "type": "number",
+          "description": "Used with `STOP/STOP_MARKET` or `TAKE_PROFIT/TAKE_PROFIT_MARKET` orders.",
+          "format": "float",
+          "example": 1
+        },
+        "closePosition": {
+          "type": "string",
+          "description": "`true`, `false`；Close-All,used with `STOP_MARKET` or `TAKE_PROFIT_MARKET`.",
+          "example": "true"
+        },
+        "activationPrice": {
+          "type": "number",
+          "description": "Used with `TRAILING_STOP_MARKET` orders, default as the\nlatest price(supporting different `workingType`)",
+          "format": "float",
+          "example": 1
+        },
+        "callbackRate": {
+          "type": "number",
+          "description": "Used with `TRAILING_STOP_MARKET` orders, min 0.1, max 10 where 1 for 1%",
+          "format": "float",
+          "example": 5000
+        },
+        "timeInForce": {
+          "type": "string",
+          "enum": [
+            "GTC",
+            "IOC",
+            "FOK",
+            "GTX"
+          ],
+          "example": "GTC"
+        },
+        "workingType": {
+          "type": "string",
+          "description": "'stopPrice triggered by: \"MARK_PRICE\", \"CONTRACT_PRICE\".",
+          "enum": [
+            "MARK_PRICE",
+            "CONTRACT_PRICE"
+          ],
+          "example": "MARK_PRICE"
+        },
+        "priceProtect": {
+          "type": "string",
+          "description": "\"true\" or \"false\". Used with\n`STOP/STOP_MARKET` or `TAKE_PROFIT/TAKE_PROFIT_MARKET`\norders.",
+          "enum": [
+            "true",
+            "false"
+          ],
+          "example": "TRUE"
+        },
+        "newOrderRespType": {
+          "type": "string",
+          "enum": [
+            "ACK",
+            "RESULT"
+          ],
+          "example": "ACK"
+        },
+        "priceMatch": {
+          "type": "string",
+          "description": "only avaliable for `LIMIT`/`STOP`/`TAKE_PROFIT` order;\nCan't be passed together with `price`",
+          "enum": [
+            "OPPONENT",
+            "OPPONENT_5",
+            "OPPONENT_10",
+            "OPPONENT_20",
+            "QUEUE",
+            "QUEUE_5",
+            "QUEUE_10",
+            "QUEUE_20"
+          ],
+          "example": "OPPONENT"
+        },
+        "selfTradePreventionMode": {
+          "type": "string",
+          "description": "`EXPIRE_TAKER`:expire taker order when STP triggers/\n`EXPIRE_MAKER`:expire taker order when STP triggers/\n`EXPIRE_BOTH`:expire both orders when STP triggers",
+          "enum": [
+            "NONE",
+            "EXPIRE_TAKER",
+            "EXPIRE_BOTH",
+            "EXPIRE_MAKER"
+          ],
+          "example": "EXPIRE_TAKER"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol",
+        "side",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "description": "New Order (TRADE)\nSend in a new order.\n\nNotes:\n- Additional mandatory parameters based on `type`:\n  - Order with type `STOP`, parameter `timeInForce` can be sent ( default `GTC`).\n  - Order with type `TAKE_PROFIT`, parameter `timeInForce` can be sent ( default `GTC`).\n  - Condition orders will be triggered when:\n  - If parameter`priceProtect`is sent as true:\n  - when price reaches the `stopPrice` ，the difference rate between \"MARK_PRICE\" and \"CONTRACT_PRICE\" cannot be larger than the \"triggerProtect\" of the symbol\n  - \"triggerProtect\" of a symbol can be got from `GET /dapi/v1/exchangeInfo`\n  - `STOP`, `STOP_MARKET`:\n  - BUY: latest price (\"MARK_PRICE\" or \"CONTRACT_PRICE\") >= `stopPrice`\n  - SELL: latest price (\"MARK_PRICE\" or \"CONTRACT_PRICE\")\n  -`TAKE_PROFIT`, `TAKE_PROFIT_MARKET`:\n  - BUY: latest price (\"MARK_PRICE\" or \"CONTRACT_PRICE\")\n  - SELL: latest price (\"MARK_PRICE\" or \"CONTRACT_PRICE\") >= `stopPrice`\n  - `TRAILING_STOP_MARKET`:\n  - BUY: the lowest price after order placed ``= the lowest price * (1 + `callbackRate`)\n  - SELL: the highest price after order placed >= `activationPrice`, and the latest price\n\n  - For `TRAILING_STOP_MARKET`, if you got such error code. > `{\"code\": -2021, \"msg\": \"Order would immediately trigger.\"}` > means that the parameters you send do not meet the following requirements:\n  - BUY: `activationPrice` should be smaller than latest price.\n  - SELL: `activationPrice` should be larger than latest price.\n  - If `newOrderRespType ` is sent as `RESULT` :\n  - `MARKET` order: the final FILLED result of the order will be return directly.\n  - `LIMIT` order with special `timeInForce`: the final status result of the order(FILLED or EXPIRED) will be returned directly.\n  - `STOP_MARKET`, `TAKE_PROFIT_MARKET` with `closePosition`=`true`:\n  - Follow the same rules for condition orders.\n  - If triggered,**close all** current long position( if `SELL`) or current short position( if `BUY`).\n  - Cannot be used with `quantity` parameter\n  - Cannot be used with `reduceOnly` parameter\n  - In Hedge Mode,cannot be used with `BUY` orders in `LONG` position side. and cannot be used with `SELL` orders in `SHORT` position side\n\n  - `selfTradePreventionMode` is only effective when `timeInForce` set to `IOC` or `GTC`."
+  },
+  {
+    "name": "futures_coin.positionInformation",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "marginAsset": {
+          "type": "string",
+          "example": "USDT"
+        },
+        "pair": {
+          "type": "string",
+          "example": "BTCUSDT"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Position Information (USER_DATA)\nGet current account information.\n\nNotes:\n- If neither `marginAsset` nor `pair` is sent, positions of all symbols with `TRADING` status will be returned.\n- for One-way Mode user, the response will only show the \"BOTH\" positions\n- for Hedge Mode user, the response will show \"BOTH\", \"LONG\", and \"SHORT\" positions. **Note** > Please use with user data stream `ACCOUNT_UPDATE` to meet your timeliness and accuracy needs.\n- Please use with user data stream ACCOUNT_UPDATE to meet your timeliness and accuracy needs."
+  },
+  {
+    "name": "futures_coin.queryOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Symbol",
+          "example": "BTCUSD_200925"
+        },
+        "orderId": {
+          "type": "integer",
+          "description": "Order ID",
+          "format": "int64",
+          "example": 1
+        },
+        "origClientOrderId": {
+          "type": "string",
+          "description": "Client order ID",
+          "example": "1"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "additionalProperties": false
+    },
+    "description": "Query Order (USER_DATA)\nCheck an order's status.\n\n* These orders will not be found:\n  * order status is CANCELED or EXPIRED AND order has NO filled trade AND created time + 3 days < current time\n  * order create time + 90 days < current time\n\nNotes:\n- Either `orderId` or `origClientOrderId` must be sent."
+  },
+  {
+    "name": "futures_coin.symbolOrderBookTicker",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Symbol",
+          "example": "BTCUSD_200626"
+        },
+        "pair": {
+          "type": "string",
+          "description": "Symbol",
+          "example": "BTCUSD"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Symbol Order Book Ticker\nBest price/qty on the order book for a symbol or symbols.\n\nNotes:\n- Symbol and pair cannot be sent together\n- If a pair is sent,tickers for all symbols of the pair will be returned\n- If either a pair or symbol is sent, tickers for all symbols of all pairs will be returned"
+  },
+  {
+    "name": "futures_coin.symbolPriceTicker",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Symbol",
+          "example": "BTCUSD_200626"
+        },
+        "pair": {
+          "type": "string",
+          "description": "Pair",
+          "example": "BTCUSD"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Symbol Price Ticker\nLatest price for a symbol or symbols.\n\nNotes:\n- Symbol and pair cannot be sent together\n- If a pair is sent,tickers for all symbols of the pair will be returned\n- If either a pair or symbol is sent, tickers for all symbols of all pairs will be returned"
+  },
+  {
+    "name": "futures_usds.cancelAlgoOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "algoId": {
+          "type": "integer",
+          "format": "int64",
+          "example": 2146760
+        },
+        "clientAlgoId": {
+          "type": "string",
+          "example": "6B2I9XVcJpCjqPAJ4YoFX7"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Cancel Algo Order (TRADE)\nCancel an active algo (conditional) order, including TP/SL (Take Profit / Stop Loss) and trailing stop orders on USD-M Futures.\n\nNotes:\n- Either `algoId` or `clientAlgoId` must be sent."
+  },
+  {
+    "name": "futures_usds.cancelOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BTCUSDT"
+        },
+        "orderId": {
+          "type": "integer",
+          "format": "int64",
+          "example": 283194212
+        },
+        "origClientOrderId": {
+          "type": "string",
+          "example": "myOrder1"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "additionalProperties": false
+    },
+    "description": "Cancel Order (TRADE)\nCancel an active order.\n\nNotes:\n- Either `orderId` or `origClientOrderId` must be sent."
+  },
+  {
+    "name": "futures_usds.currentAllOpenOrders",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BTCUSDT"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Current All Open Orders (USER_DATA)\nGet all open orders on a symbol.\n\nNotes:\n- If the symbol is not sent, orders for all symbols will be returned in an array."
+  },
+  {
+    "name": "futures_usds.exchangeInformation",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Exchange Information\nCurrent exchange trading rules and symbol information"
+  },
+  {
+    "name": "futures_usds.futuresAccountBalanceV3",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Futures Account Balance V3 (USER_DATA)\nQuery account balance information."
+  },
+  {
+    "name": "futures_usds.getCurrentPositionMode",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Get Current Position Mode (USER_DATA)\nGet user's position mode (Hedge Mode or One-way Mode ) on ***EVERY symbol***"
+  },
+  {
+    "name": "futures_usds.markPrice",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BTCUSDT"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Mark Price\nMark Price and Funding Rate"
+  },
+  {
+    "name": "futures_usds.newAlgoOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "algoType": {
+          "type": "string",
+          "enum": [
+            "CONDITIONAL"
+          ],
+          "example": "CONDITIONAL"
+        },
+        "symbol": {
+          "type": "string",
+          "example": "BNBUSDT"
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "BUY",
+            "SELL"
+          ],
+          "example": "BUY"
+        },
+        "positionSide": {
+          "type": "string",
+          "description": "Default `BOTH` for One-way Mode ; `LONG` or `SHORT` for Hedge Mode. It must be sent in Hedge Mode.",
+          "example": "BOTH"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "LIMIT",
+            "MARKET",
+            "STOP",
+            "STOP_MARKET",
+            "TAKE_PROFIT",
+            "TAKE_PROFIT_MARKET",
+            "TRAILING_STOP_MARKET"
+          ],
+          "example": "STOP_MARKET"
+        },
+        "timeInForce": {
+          "type": "string",
+          "enum": [
+            "GTC",
+            "IOC",
+            "FOK",
+            "GTX",
+            "GTD",
+            "RPI"
+          ],
+          "example": "GTC"
+        },
+        "quantity": {
+          "type": "number",
+          "description": "Cannot be sent with `closePosition`=`true`(Close-All)",
+          "format": "float",
+          "example": 1
+        },
+        "price": {
+          "type": "number",
+          "format": "float",
+          "example": 1
+        },
+        "triggerPrice": {
+          "type": "number",
+          "description": "Trigger price",
+          "format": "float",
+          "example": 1
+        },
+        "workingType": {
+          "type": "string",
+          "enum": [
+            "MARK_PRICE",
+            "CONTRACT_PRICE"
+          ],
+          "example": "MARK_PRICE"
+        },
+        "priceMatch": {
+          "type": "string",
+          "description": "only avaliable for `LIMIT`/`STOP`/`TAKE_PROFIT` order; Can't be passed together with `price`",
+          "enum": [
+            "OPPONENT",
+            "OPPONENT_5",
+            "OPPONENT_10",
+            "OPPONENT_20",
+            "QUEUE",
+            "QUEUE_5",
+            "QUEUE_10",
+            "QUEUE_20"
+          ],
+          "example": "OPPONENT"
+        },
+        "closePosition": {
+          "type": "string",
+          "description": "Close-All，used with `STOP_MARKET` or `TAKE_PROFIT_MARKET`.",
+          "enum": [
+            "true",
+            "false"
+          ],
+          "example": "TRUE"
+        },
+        "priceProtect": {
+          "type": "string",
+          "description": "Used with `STOP_MARKET` or `TAKE_PROFIT_MARKET` order. when price reaches the triggerPrice ，the difference rate between \"MARK_PRICE\" and \"CONTRACT_PRICE\" cannot be larger than the Price Protection Threshold of the symbol.'",
+          "enum": [
+            "true",
+            "false"
+          ],
+          "example": "TRUE"
+        },
+        "reduceOnly": {
+          "type": "string",
+          "description": "Cannot be sent in Hedge Mode; cannot be sent with `closePosition`=`true`'",
+          "enum": [
+            "true",
+            "false"
+          ],
+          "example": "TRUE"
+        },
+        "activatePrice": {
+          "type": "number",
+          "description": "Used with `TRAILING_STOP_MARKET` orders, default as the latest price(supporting different `workingType`)",
+          "format": "float",
+          "example": 1
+        },
+        "callbackRate": {
+          "type": "number",
+          "description": "Used with `TRAILING_STOP_MARKET` orders",
+          "format": "float",
+          "minimum": 0.1,
+          "maximum": 10,
+          "example": 1
+        },
+        "clientAlgoId": {
+          "type": "string",
+          "description": "A unique id among open orders. Automatically generated if not sent. Can only be string following the rule: `^[\\.A-Z\\:/a-z0-9_-]{1,36}$`",
+          "example": "1"
+        },
+        "newOrderRespType": {
+          "type": "string",
+          "enum": [
+            "ACK",
+            "RESULT"
+          ],
+          "example": "ACK"
+        },
+        "selfTradePreventionMode": {
+          "type": "string",
+          "description": "`EXPIRE_TAKER`:expire taker order when STP triggers / `EXPIRE_MAKER`:expire taker order when STP triggers/ `EXPIRE_BOTH`:expire both orders when STP triggers; default `NONE`",
+          "enum": [
+            "NONE",
+            "EXPIRE_TAKER",
+            "EXPIRE_BOTH",
+            "EXPIRE_MAKER"
+          ],
+          "example": "EXPIRE_TAKER"
+        },
+        "goodTillDate": {
+          "type": "integer",
+          "description": "order cancel time for timeInForce `GTD`, mandatory when `timeInforce` set to `GTD`; order the timestamp only retains second-level precision, ms part will be ignored; The goodTillDate timestamp must be greater than the current time plus 600 seconds and smaller than 253402300799000",
+          "format": "int64",
+          "example": 1770736694138
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "example": 5000
+        }
+      },
+      "required": [
+        "algoType",
+        "symbol",
+        "side",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "description": "New Algo Order (TRADE)\nSend in a new algo (conditional) order. Use this endpoint to place **TP/SL (Take Profit / Stop Loss)** and trailing stop orders on USD-M Futures. Supported order types under `algoType=CONDITIONAL` are `STOP_MARKET`, `TAKE_PROFIT_MARKET`, `STOP`, `TAKE_PROFIT`, and `TRAILING_STOP_MARKET`.\n\nNotes:\n- Algo order with type `STOP`, parameter `timeInForce` can be sent (default `GTC`).\n- Algo order with type `TAKE_PROFIT`, parameter `timeInForce` can be sent ( default `GTC`).\n- Condition orders will be triggered when:\n  - If parameter`priceProtect`is sent as true:\n    - when price reaches the `triggerPrice` ，the difference rate between \"MARK_PRICE\" and \"CONTRACT_PRICE\" cannot be larger than the \"triggerProtect\" of the symbol\n    - \"triggerProtect\" of a symbol can be got from `GET /fapi/v1/exchangeInfo`\n  - `STOP`, `STOP_MARKET`:\n    - BUY: latest price (\"MARK_PRICE\" or \"CONTRACT_PRICE\") >= `triggerPrice`\n    - SELL: latest price (\"MARK_PRICE\" or \"CONTRACT_PRICE\")\n  - `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`:\n    - BUY: latest price (\"MARK_PRICE\" or \"CONTRACT_PRICE\")\n    - SELL: latest price (\"MARK_PRICE\" or \"CONTRACT_PRICE\") >= `triggerPrice`\n  - `TRAILING_STOP_MARKET`:\n    - BUY: the lowest price after order placed = the lowest price * (1 + `callbackRate`)\n    - SELL: the highest price after order placed >= `activatePrice`, and the latest price\n- For `TRAILING_STOP_MARKET`, if you got such error code. > `{\"code\": -2021, \"msg\": \"Order would immediately trigger.\"}` > means that the parameters you send do not meet the following requirements:\n  - BUY: `activatePrice` should be smaller than latest price.\n  - SELL: `activatePrice` should be larger than latest price.\n- `STOP_MARKET`, `TAKE_PROFIT_MARKET` with `closePosition`=`true`:\n  - Follow the same rules for condition orders.\n  - If triggered，**close all** current long position( if `SELL`) or current short position( if `BUY`).\n  - Cannot be used with `quantity` paremeter\n  - Cannot be used with `reduceOnly` parameter\n  - In Hedge Mode,cannot be used with `BUY` orders in `LONG` position side. and cannot be used with `SELL` orders in `SHORT` position side\n- `selfTradePreventionMode` is only effective when `timeInForce` set to `IOC` or `GTC` or `GTD`."
+  },
+  {
+    "name": "futures_usds.newOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BTCUSDT"
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "BUY",
+            "SELL"
+          ],
+          "example": "BUY"
+        },
+        "positionSide": {
+          "type": "string",
+          "description": "Default `BOTH` for One-way Mode ; `LONG` or `SHORT` for Hedge Mode. It must be sent in Hedge Mode.",
+          "example": "BOTH"
+        },
+        "type": {
+          "type": "string",
+          "description": "Order type",
+          "enum": [
+            "LIMIT",
+            "MARKET",
+            "STOP",
+            "STOP_MARKET",
+            "TAKE_PROFIT",
+            "TAKE_PROFIT_MARKET",
+            "TRAILING_STOP_MARKET"
+          ],
+          "example": "LIMIT"
+        },
+        "timeInForce": {
+          "type": "string",
+          "enum": [
+            "GTC",
+            "IOC",
+            "FOK",
+            "GTX",
+            "GTD",
+            "RPI"
+          ],
+          "example": "GTC"
+        },
+        "reduceOnly": {
+          "type": "string",
+          "description": "Cannot be sent in Hedge Mode",
+          "enum": [
+            "true",
+            "false"
+          ],
+          "example": "TRUE"
+        },
+        "quantity": {
+          "type": "number",
+          "format": "float",
+          "example": 1
+        },
+        "price": {
+          "type": "number",
+          "format": "float",
+          "example": 1
+        },
+        "newClientOrderId": {
+          "type": "string",
+          "description": "A unique id among open orders. Automatically generated if not sent. Can only be string following the rule: `^[\\.A-Z\\:/a-z0-9_-]{1,36}$`",
+          "example": "1"
+        },
+        "newOrderRespType": {
+          "type": "string",
+          "enum": [
+            "ACK",
+            "RESULT"
+          ],
+          "example": "ACK"
+        },
+        "priceMatch": {
+          "type": "string",
+          "description": "only avaliable for `LIMIT`/`STOP`/`TAKE_PROFIT` order; Can't be passed together with `price`",
+          "enum": [
+            "OPPONENT",
+            "OPPONENT_5",
+            "OPPONENT_10",
+            "OPPONENT_20",
+            "QUEUE",
+            "QUEUE_5",
+            "QUEUE_10",
+            "QUEUE_20"
+          ],
+          "example": "OPPONENT"
+        },
+        "selfTradePreventionMode": {
+          "type": "string",
+          "description": "`EXPIRE_TAKER`:expire taker order when STP triggers/ `EXPIRE_MAKER`:expire taker order when STP triggers/ `EXPIRE_BOTH`:expire both orders when STP triggers; default `EXPIRE_MAKER`",
+          "enum": [
+            "EXPIRE_TAKER",
+            "EXPIRE_BOTH",
+            "EXPIRE_MAKER"
+          ],
+          "example": "EXPIRE_TAKER"
+        },
+        "goodTillDate": {
+          "type": "integer",
+          "description": "order cancel time for timeInForce `GTD`, mandatory when `timeInforce` set to `GTD`; order the timestamp only retains second-level precision, ms part will be ignored; The goodTillDate timestamp must be greater than the current time plus 600 seconds and smaller than 253402300799000",
+          "format": "int64",
+          "example": 1770736694138
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol",
+        "side",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "description": "New Order (TRADE)\nSend in a new order.\n\nNotes:\nAdditional mandatory parameters based on `type`:\n\n| Type | Additional mandatory parameters |\n|------|----------------------------------|\n| `LIMIT` | `timeInForce`, `quantity`, `price` |\n| `MARKET` | `quantity` |\n\n- If `newOrderRespType` is sent as `RESULT`:\n  - `MARKET` order: the final FILLED result of the order will be returned directly.\n  - `LIMIT` order with special `timeInForce`: the final status result of the order (FILLED or EXPIRED) will be returned directly.\n- `selfTradePreventionMode` is only effective when `timeInForce` is set to `IOC`, `GTC`, or `GTD`.\n- In extreme market conditions, `timeInForce` `GTD` order auto-cancel time might be delayed compared to `goodTillDate`."
+  },
+  {
+    "name": "futures_usds.positionInformationV3",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BTCUSDT"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Position Information V3 (USER_DATA)\nGet current position information(only symbol that has position or open\norders will be returned).\n\nNotes:\n- Please use with user data stream `ACCOUNT_UPDATE` to meet your timeliness and accuracy needs."
+  },
+  {
+    "name": "futures_usds.queryAlgoOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "algoId": {
+          "type": "integer",
+          "description": "Order ID",
+          "format": "int64",
+          "example": 1
+        },
+        "clientAlgoId": {
+          "type": "string",
+          "description": "Client order ID",
+          "example": "1"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Query Algo Order (USER_DATA)\nCheck the status of an algo (conditional) order, such as TP/SL (Take Profit / Stop Loss) or trailing stop orders on USD-M Futures.\n\n* These orders will not be found:\n  * order status is `CANCELED` or `EXPIRED` **AND** order has NO filled trade **AND** created time + 3 days < current time\n  * order create time + 90 days < current time\n\nNotes:\n- Either `algoId` or `clientAlgoId` must be sent.\n- `algoId` is self-increment for each specific `symbol`"
+  },
+  {
+    "name": "futures_usds.queryOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BTCUSDT"
+        },
+        "orderId": {
+          "type": "integer",
+          "format": "int64",
+          "example": 1917641
+        },
+        "origClientOrderId": {
+          "type": "string",
+          "example": "abc"
+        },
+        "recvWindow": {
+          "type": "integer",
+          "format": "int64",
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "additionalProperties": false
+    },
+    "description": "Query Order (USER_DATA)\nCheck an order's status.\n\n* These orders will not be found:\n  * order status is `CANCELED` or `EXPIRED` **AND** order has NO filled trade **AND** created time + 3 days < current time\n  * order create time + 90 days < current time\n\nNotes:\n- Either `orderId` or `origClientOrderId` must be sent.\n- `orderId` is self-increment for each specific `symbol`"
+  },
+  {
+    "name": "futures_usds.symbolOrderBookTicker",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BTCUSDT"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Symbol Order Book Ticker\nBest price/qty on the order book for a symbol or symbols.\n\nRetail Price Improvement(RPI) orders are not visible and excluded in the\nresponse message.\n\nNotes:\n- If the symbol is not sent, bookTickers for all symbols will be returned in an array.\n- The field `X-MBX-USED-WEIGHT-1M` in response header is not accurate from this endpoint, please ignore."
+  },
+  {
+    "name": "futures_usds.symbolPriceTicker",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BTCUSDT"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Symbol Price Ticker\nLatest price for a symbol or symbols.\n\nNotes:\n- If the symbol is not sent, prices for all symbols will be returned in an array."
+  },
+  {
+    "name": "spot.deleteOpenOrders",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BNBUSDT"
+        },
+        "recvWindow": {
+          "type": "number",
+          "description": "Supports up to three decimal places of precision (e.g., 6000.346) so that microseconds may be specified.",
+          "format": "float",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "additionalProperties": false
+    },
+    "description": "Cancel All Open Orders on a Symbol (TRADE)\nCancels all active orders on a symbol.\nThis includes orders that are part of an order list.\n\nNotes:\n**Data Source:** Matching Engine"
+  },
+  {
+    "name": "spot.deleteOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BNBUSDT"
+        },
+        "orderId": {
+          "type": "integer",
+          "format": "int64",
+          "example": 1
+        },
+        "origClientOrderId": {
+          "type": "string",
+          "example": "myOrder1"
+        },
+        "newClientOrderId": {
+          "type": "string",
+          "description": "Used to uniquely identify this cancel. Automatically generated by default.",
+          "example": "cancelMyOrder1"
+        },
+        "cancelRestrictions": {
+          "type": "string",
+          "description": "Supported values: <br>`ONLY_NEW` - Cancel will succeed if the order status is `NEW`.<br> `ONLY_PARTIALLY_FILLED` - Cancel will succeed if order status is `PARTIALLY_FILLED`.",
+          "enum": [
+            "ONLY_NEW",
+            "ONLY_PARTIALLY_FILLED"
+          ],
+          "example": "ONLY_NEW"
+        },
+        "recvWindow": {
+          "type": "number",
+          "description": "Supports up to three decimal places of precision (e.g., 6000.346) so that microseconds may be specified.",
+          "format": "float",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "additionalProperties": false
+    },
+    "description": "Cancel order (TRADE)\nCancel an active order.\n\nNotes:\n**Data Source:** Matching Engine\n\n- Either `orderId` or `origClientOrderId` must be sent.\n- If both `orderId` and `origClientOrderId` are provided, the `orderId` is searched first, then the `origClientOrderId` from that result is checked against that order. If both conditions are not met the request will be rejected.\n- The performance for canceling an order (single cancel or as part of a cancel-replace) is always better when only `orderId` is sent. Sending `origClientOrderId` or both `orderId` + `origClientOrderId` will be slower."
+  },
+  {
+    "name": "spot.exchangeInfo",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Example: curl -X GET \"https://api.binance.com/api/v3/exchangeInfo?symbol=BNBBTC\"",
+          "example": "ETHBTC"
+        },
+        "symbols": {
+          "type": "array",
+          "description": "Examples: curl -X GET \"https://api.binance.com/api/v3/exchangeInfo?symbols=%5B%22BNBBTC%22,%22BTCUSDT%22%5D\" or curl -g -X GET 'https://api.binance.com/api/v3/exchangeInfo?symbols=[\"BTCUSDT\",\"BNBBTC\"]'",
+          "example": [
+            "BTCUSDT",
+            "BNBBTC"
+          ],
+          "items": {
+            "type": "string",
+            "example": "BTCUSDT"
+          }
+        },
+        "permissions": {
+          "type": "array",
+          "description": "Examples: curl -X GET \"https://api.binance.com/api/v3/exchangeInfo?permissions=SPOT\"\n\ncurl -X GET \"https://api.binance.com/api/v3/exchangeInfo?permissions=%5B%22MARGIN%22%2C%22LEVERAGED%22%5D\"\nor\ncurl -g -X GET 'https://api.binance.com/api/v3/exchangeInfo?permissions=[\"MARGIN\",\"LEVERAGED\"]'",
+          "example": [
+            "SPOT"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "SPOT",
+              "MARGIN",
+              "LEVERAGED",
+              "TRD_GRP_002",
+              "TRD_GRP_003",
+              "TRD_GRP_004",
+              "TRD_GRP_005",
+              "TRD_GRP_006",
+              "TRD_GRP_007",
+              "TRD_GRP_008",
+              "TRD_GRP_009",
+              "TRD_GRP_010",
+              "TRD_GRP_011",
+              "TRD_GRP_012",
+              "TRD_GRP_013",
+              "TRD_GRP_014",
+              "TRD_GRP_015",
+              "TRD_GRP_016",
+              "TRD_GRP_017",
+              "TRD_GRP_018",
+              "TRD_GRP_019",
+              "TRD_GRP_020",
+              "TRD_GRP_021",
+              "TRD_GRP_022",
+              "TRD_GRP_023",
+              "TRD_GRP_024",
+              "TRD_GRP_025"
+            ],
+            "example": "SPOT"
+          }
+        },
+        "showPermissionSets": {
+          "type": "boolean",
+          "description": "Controls whether the content of the `permissionSets` field is populated or not.",
+          "example": false
+        },
+        "symbolStatus": {
+          "type": "string",
+          "description": "Filters for symbols that have this `tradingStatus`. Cannot be used in combination with `symbols` or `symbol`.",
+          "enum": [
+            "TRADING",
+            "HALT",
+            "BREAK"
+          ],
+          "example": "TRADING"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Exchange information\nCurrent exchange trading rules and symbol information\n\nNotes:\n**Data Source:** Memory\n\n**Notes:**\n* If the value provided to `symbol` or `symbols` do not exist, the endpoint will throw an error saying the symbol is invalid.\n* All parameters are optional.\n* `permissions` can support single or multiple values (e.g. `SPOT`, `[\"MARGIN\",\"LEVERAGED\"]`). This cannot be used in combination with `symbol` or `symbols`.\n* If `permissions` parameter not provided, all symbols that have either `SPOT`, `MARGIN`, or `LEVERAGED` permission will be exposed.\n  * To display symbols with any permission you need to specify them explicitly in `permissions`: (e.g. `[\"SPOT\",\"MARGIN\",...]`.). See Account and Symbol Permissions for the full list.\n\n**Examples of Symbol Permissions Interpretation from the Response:**\n\n* `[[\"A\",\"B\"]]` means you may place an order if your account has either permission \"A\" **or** permission \"B\".\n* `[[\"A\"],[\"B\"]]` means you can place an order if your account has permission \"A\" **and** permission \"B\".\n* `[[\"A\"],[\"B\",\"C\"]]` means you can place an order if your account has permission \"A\" **and** permission \"B\" or permission \"C\". (Inclusive or is applied here, not exclusive or, so your account may have both permission \"B\" and permission \"C\".)"
+  },
+  {
+    "name": "spot.getAccount",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "omitZeroBalances": {
+          "type": "boolean",
+          "description": "When set to `true`, emits only the non-zero balances of an account.",
+          "example": false
+        },
+        "recvWindow": {
+          "type": "number",
+          "description": "Supports up to three decimal places of precision (e.g., 6000.346) so that microseconds may be specified.",
+          "format": "float",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Account information (USER_DATA)\nGet current account information.\n\nNotes:\n**Data Source:** Memory => Database"
+  },
+  {
+    "name": "spot.getOpenOrders",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "LTCBTC"
+        },
+        "recvWindow": {
+          "type": "number",
+          "description": "Supports up to three decimal places of precision (e.g., 6000.346) so that microseconds may be specified.",
+          "format": "float",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Current open orders (USER_DATA)\nGet all open orders on a symbol. **Careful** when accessing this with no symbol.\n\nNotes:\n**Data Source:** Memory => Database\n\n- If the symbol is not sent, orders for all symbols will be returned in an array."
+  },
+  {
+    "name": "spot.getOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "LTCBTC"
+        },
+        "orderId": {
+          "type": "integer",
+          "format": "int64",
+          "example": 1
+        },
+        "origClientOrderId": {
+          "type": "string",
+          "example": "myOrder1"
+        },
+        "recvWindow": {
+          "type": "number",
+          "description": "Supports up to three decimal places of precision (e.g., 6000.346) so that microseconds may be specified.",
+          "format": "float",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "additionalProperties": false
+    },
+    "description": "Query order (USER_DATA)\nCheck an order's status.\n\nNotes:\n**Data Source:** Memory => Database\n\n- Either `orderId` or `origClientOrderId` must be sent.\n- If both `orderId` and `origClientOrderId` are provided, the `orderId` is searched first, then the `origClientOrderId` from that result is checked against that order. If both conditions are not met the request will be rejected.\n- For some historical orders `cummulativeQuoteQty` will be < 0, meaning the data is not available at this time."
+  },
+  {
+    "name": "spot.getOrderList",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "orderListId": {
+          "type": "integer",
+          "description": "Query order list by `orderListId`. `orderListId` or `origClientOrderId` must be provided.",
+          "format": "int64",
+          "example": 27
+        },
+        "origClientOrderId": {
+          "type": "string",
+          "description": "Query order list by `listClientOrderId`. `orderListId` or `origClientOrderId` must be provided.",
+          "example": "1"
+        },
+        "recvWindow": {
+          "type": "number",
+          "description": "Supports up to three decimal places of precision (e.g., 6000.346) so that microseconds may be specified.",
+          "format": "float",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Query Order list (USER_DATA)\nRetrieves a specific order list based on provided optional parameters.\n\nNotes:\n**Data Source:** Database"
+  },
+  {
+    "name": "spot.newOrder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BNBUSDT"
+        },
+        "side": {
+          "type": "string",
+          "description": "Please see [Enums](/products/spot/enums#side) for supported values.",
+          "enum": [
+            "BUY",
+            "SELL"
+          ],
+          "example": "BUY"
+        },
+        "type": {
+          "type": "string",
+          "description": "Please see [Enums](/products/spot/enums#ordertypes) for supported values.",
+          "enum": [
+            "MARKET",
+            "LIMIT",
+            "STOP_LOSS",
+            "STOP_LOSS_LIMIT",
+            "TAKE_PROFIT",
+            "TAKE_PROFIT_LIMIT",
+            "LIMIT_MAKER"
+          ],
+          "example": "MARKET"
+        },
+        "timeInForce": {
+          "type": "string",
+          "description": "Please see [Enums](/products/spot/enums#timeinforce) for supported values.",
+          "enum": [
+            "GTC",
+            "IOC",
+            "FOK"
+          ],
+          "example": "GTC"
+        },
+        "quantity": {
+          "type": "number",
+          "format": "float",
+          "example": 1
+        },
+        "quoteOrderQty": {
+          "type": "number",
+          "format": "float",
+          "example": 1
+        },
+        "price": {
+          "type": "number",
+          "format": "float",
+          "example": 400
+        },
+        "newClientOrderId": {
+          "type": "string",
+          "description": "A unique id among open orders. Automatically generated if not sent.<br/> Orders with the same `newClientOrderID` can be accepted only when the previous one is filled, otherwise the order will be rejected.",
+          "example": "myOrder1"
+        },
+        "strategyId": {
+          "type": "integer",
+          "format": "int64",
+          "example": 1
+        },
+        "strategyType": {
+          "type": "integer",
+          "description": "The value cannot be less than `1000000`.",
+          "minimum": 1000000,
+          "example": 1
+        },
+        "stopPrice": {
+          "type": "number",
+          "description": "Used with `STOP_LOSS`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT`, and `TAKE_PROFIT_LIMIT` orders.",
+          "format": "float",
+          "example": 1
+        },
+        "trailingDelta": {
+          "type": "integer",
+          "description": "See Trailing Stop order FAQ",
+          "format": "int64",
+          "example": 1
+        },
+        "icebergQty": {
+          "type": "number",
+          "description": "Used with `LIMIT`, `STOP_LOSS_LIMIT`, and `TAKE_PROFIT_LIMIT` to create an iceberg order.",
+          "format": "float",
+          "example": 1
+        },
+        "newOrderRespType": {
+          "type": "string",
+          "description": "`MARKET` and `LIMIT` order types default to `FULL`, all other orders default to `ACK`.",
+          "enum": [
+            "ACK",
+            "RESULT",
+            "FULL"
+          ],
+          "example": "ACK"
+        },
+        "selfTradePreventionMode": {
+          "type": "string",
+          "description": "The allowed enums is dependent on what is configured on the symbol.",
+          "enum": [
+            "NONE",
+            "EXPIRE_TAKER",
+            "EXPIRE_MAKER",
+            "EXPIRE_BOTH",
+            "DECREMENT",
+            "TRANSFER"
+          ],
+          "example": "NONE"
+        },
+        "pegPriceType": {
+          "type": "string",
+          "description": "See Pegged Orders Info",
+          "enum": [
+            "PRIMARY_PEG",
+            "MARKET_PEG"
+          ],
+          "example": "PRIMARY_PEG"
+        },
+        "pegOffsetValue": {
+          "type": "integer",
+          "description": "Price level to peg the price to (max: 100). See Pegged Orders Info",
+          "maximum": 100,
+          "example": 1
+        },
+        "pegOffsetType": {
+          "type": "string",
+          "description": "Only `PRICE_LEVEL` is supported. See Pegged Orders Info",
+          "enum": [
+            "PRICE_LEVEL"
+          ],
+          "example": "PRICE_LEVEL"
+        },
+        "recvWindow": {
+          "type": "number",
+          "description": "Supports up to three decimal places of precision (e.g., 6000.346) so that microseconds may be specified.",
+          "format": "float",
+          "maximum": 60000,
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol",
+        "side",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "description": "New order (TRADE)\nSend in a new order.\n\nThis adds 1 order to the `EXCHANGE_MAX_ORDERS` filter and the `MAX_NUM_ORDERS` filter.\n\nUnfilled Order Count: 1\n\nNotes:\n**Data Source:** Matching Engine\n\nSome additional mandatory parameters based on order `type`:\n\nType | Additional mandatory parameters | Additional Information\n------------ | ------------| ------\n`LIMIT` | `timeInForce`, `quantity`, `price`|\n`MARKET` | `quantity` or `quoteOrderQty`| `MARKET` orders using the `quantity` field specifies the amount of the `base asset` the user wants to buy or sell at the market price. <br/> E.g. MARKET order on BTCUSDT will specify how much BTC the user is buying or selling. <br/><br/> `MARKET` orders using `quoteOrderQty` specifies the amount the user wants to spend (when buying) or receive (when selling) the `quote` asset; the correct `quantity` will be determined based on the market liquidity and `quoteOrderQty`. <br/> E.g. Using the symbol BTCUSDT: <br/> `BUY` side, the order will buy as many BTC as `quoteOrderQty` USDT can. <br/> `SELL` side, the order will sell as much BTC needed to receive `quoteOrderQty` USDT.\n`STOP_LOSS` | `quantity`, `stopPrice` or `trailingDelta`| This will execute a `MARKET` order when the conditions are met. (e.g. `stopPrice` is met or `trailingDelta` is activated)\n`STOP_LOSS_LIMIT` | `timeInForce`, `quantity`,  `price`, `stopPrice` or `trailingDelta`\n`TAKE_PROFIT` | `quantity`, `stopPrice` or `trailingDelta` | This will execute a `MARKET` order when the conditions are met. (e.g. `stopPrice` is met or `trailingDelta` is activated)\n`TAKE_PROFIT_LIMIT` | `timeInForce`, `quantity`, `price`, `stopPrice` or `trailingDelta` |\n`LIMIT_MAKER` | `quantity`, `price`| This is a `LIMIT` order that will be rejected if the order immediately matches and trades as a taker. <br/> This is also known as a POST-ONLY order.\n\n\nNotes on using parameters for Pegged Orders:\n* These parameters are allowed for `LIMIT`, `LIMIT_MAKER`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT_LIMIT` orders.\n* If `pegPriceType` is specified, `price` becomes optional. Otherwise, it is still mandatory.\n* `pegPriceType=PRIMARY_PEG` means the primary peg, that is the best price on the same side of the order book as your order.\n* `pegPriceType=MARKET_PEG` means the market peg, that is the best price on the opposite side of the order book from your order.\n* Use `pegOffsetType` and `pegOffsetValue` to request a price level other than the best one. These parameters must be specified together.\n\nOther info:\n* Any `LIMIT` or `LIMIT_MAKER` type order can be made an iceberg order by sending an `icebergQty`.\n* Any order with an `icebergQty` MUST have `timeInForce` set to `GTC`.\n* For `STOP_LOSS`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT_LIMIT` and `TAKE_PROFIT` orders, `trailingDelta` can be combined with `stopPrice`.\n* `MARKET` orders using `quoteOrderQty` will not break `LOT_SIZE` filter rules; the order will execute a `quantity` that will have the notional value as close as possible to `quoteOrderQty`. Trigger order price rules against market price for both MARKET and LIMIT versions:\n  * Price above market price: `STOP_LOSS` `BUY`, `TAKE_PROFIT` `SELL`\n  * Price below market price: `STOP_LOSS` `SELL`, `TAKE_PROFIT` `BUY`"
+  },
+  {
+    "name": "spot.orderListOco",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BNBUSDT"
+        },
+        "listClientOrderId": {
+          "type": "string",
+          "description": "Arbitrary unique ID among open order lists. Automatically generated if not sent. A new order list with the same `listClientOrderId` is accepted only when the previous one is filled or completely expired. `listClientOrderId` is distinct from the `aboveClientOrderId` and the `belowClientOrderId`.",
+          "example": "lH1YDkuQKWiXVXHPSKYEIp"
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "BUY",
+            "SELL"
+          ],
+          "example": "BUY"
+        },
+        "quantity": {
+          "type": "number",
+          "description": "Quantity for both orders of the order list.",
+          "format": "float",
+          "example": 1
+        },
+        "aboveType": {
+          "type": "string",
+          "enum": [
+            "STOP_LOSS_LIMIT",
+            "STOP_LOSS",
+            "LIMIT_MAKER",
+            "TAKE_PROFIT",
+            "TAKE_PROFIT_LIMIT"
+          ],
+          "example": "STOP_LOSS_LIMIT"
+        },
+        "aboveClientOrderId": {
+          "type": "string",
+          "description": "Arbitrary unique ID among open orders for the above order. Automatically generated if not sent.",
+          "example": "aboveOrder1"
+        },
+        "aboveIcebergQty": {
+          "type": "integer",
+          "description": "Note that this can only be used if `aboveTimeInForce` is `GTC`.",
+          "format": "int64",
+          "example": 1
+        },
+        "abovePrice": {
+          "type": "number",
+          "description": "Can be used if `aboveType` is `STOP_LOSS_LIMIT`, `LIMIT_MAKER`, or `TAKE_PROFIT_LIMIT` to specify the limit price.",
+          "format": "float",
+          "example": 1
+        },
+        "aboveStopPrice": {
+          "type": "number",
+          "description": "Can be used if `aboveType` is `STOP_LOSS`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT`, `TAKE_PROFIT_LIMIT`. Either `aboveStopPrice` or `aboveTrailingDelta` or both, must be specified.",
+          "format": "float",
+          "example": 1
+        },
+        "aboveTrailingDelta": {
+          "type": "integer",
+          "description": "See [Trailing Stop order FAQ](/products/spot/faqs/trailing-stop-faq)",
+          "format": "int64",
+          "example": 1
+        },
+        "aboveTimeInForce": {
+          "type": "string",
+          "description": "Required if `aboveType` is `STOP_LOSS_LIMIT` or `TAKE_PROFIT_LIMIT`.",
+          "enum": [
+            "GTC",
+            "IOC",
+            "FOK"
+          ],
+          "example": "GTC"
+        },
+        "aboveStrategyId": {
+          "type": "integer",
+          "description": "Arbitrary numeric value identifying the above order within an order strategy.",
+          "format": "int64",
+          "example": 1
+        },
+        "aboveStrategyType": {
+          "type": "integer",
+          "description": "Arbitrary numeric value identifying the above order strategy. Values smaller than `1000000` are reserved and cannot be used.",
+          "example": 1
+        },
+        "abovePegPriceType": {
+          "type": "string",
+          "description": "`PRIMARY_PEG` or `MARKET_PEG`. See [Pegged Orders](/products/spot/faqs/pegged_orders)",
+          "enum": [
+            "PRIMARY_PEG",
+            "MARKET_PEG"
+          ],
+          "example": "PRIMARY_PEG"
+        },
+        "abovePegOffsetType": {
+          "type": "string",
+          "enum": [
+            "PRICE_LEVEL"
+          ],
+          "example": "PRICE_LEVEL"
+        },
+        "abovePegOffsetValue": {
+          "type": "integer",
+          "example": 1
+        },
+        "belowType": {
+          "type": "string",
+          "description": "Supported values: `STOP_LOSS`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT`, `TAKE_PROFIT_LIMIT`",
+          "enum": [
+            "STOP_LOSS",
+            "STOP_LOSS_LIMIT",
+            "TAKE_PROFIT",
+            "TAKE_PROFIT_LIMIT"
+          ],
+          "example": "STOP_LOSS"
+        },
+        "belowClientOrderId": {
+          "type": "string",
+          "description": "Arbitrary unique ID among open orders for the below order. Automatically generated if not sent.",
+          "example": "belowOrder1"
+        },
+        "belowIcebergQty": {
+          "type": "integer",
+          "description": "Note that this can only be used if `belowTimeInForce` is `GTC`.",
+          "format": "int64",
+          "example": 1
+        },
+        "belowPrice": {
+          "type": "number",
+          "description": "Can be used if `belowType` is `STOP_LOSS_LIMIT`, `LIMIT_MAKER`, or `TAKE_PROFIT_LIMIT` to specify the limit price.",
+          "format": "float",
+          "example": 1
+        },
+        "belowStopPrice": {
+          "type": "number",
+          "description": "Can be used if `belowType` is `STOP_LOSS`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT`, `TAKE_PROFIT_LIMIT`. Either `belowStopPrice` or `belowTrailingDelta` or both, must be specified.",
+          "format": "float",
+          "example": 1
+        },
+        "belowTrailingDelta": {
+          "type": "integer",
+          "description": "See [Trailing Stop order FAQ](/products/spot/faqs/trailing-stop-faq)",
+          "format": "int64",
+          "example": 1
+        },
+        "belowTimeInForce": {
+          "type": "string",
+          "description": "Required if `belowType` is `STOP_LOSS_LIMIT` or `TAKE_PROFIT_LIMIT`.",
+          "enum": [
+            "GTC",
+            "IOC",
+            "FOK"
+          ],
+          "example": "GTC"
+        },
+        "belowStrategyId": {
+          "type": "integer",
+          "description": "Arbitrary numeric value identifying the below order within an order strategy.",
+          "format": "int64",
+          "example": 1
+        },
+        "belowStrategyType": {
+          "type": "integer",
+          "description": "Arbitrary numeric value identifying the below order strategy. Values smaller than `1000000` are reserved and cannot be used.",
+          "example": 1
+        },
+        "belowPegPriceType": {
+          "type": "string",
+          "description": "See [Pegged Orders](/products/spot/faqs/pegged_orders)",
+          "enum": [
+            "PRIMARY_PEG",
+            "MARKET_PEG"
+          ],
+          "example": "PRIMARY_PEG"
+        },
+        "belowPegOffsetType": {
+          "type": "string",
+          "enum": [
+            "PRICE_LEVEL"
+          ],
+          "example": "PRICE_LEVEL"
+        },
+        "belowPegOffsetValue": {
+          "type": "integer",
+          "example": 1
+        },
+        "newOrderRespType": {
+          "type": "string",
+          "description": "Select response format: `ACK`, `RESULT`, `FULL`.",
+          "enum": [
+            "ACK",
+            "RESULT",
+            "FULL"
+          ],
+          "example": "ACK"
+        },
+        "selfTradePreventionMode": {
+          "type": "string",
+          "description": "The allowed enums is dependent on what is configured on the symbol. Supported values: [STP Modes](/products/spot/enums#stpmodes)",
+          "enum": [
+            "NONE",
+            "EXPIRE_TAKER",
+            "EXPIRE_MAKER",
+            "EXPIRE_BOTH",
+            "DECREMENT",
+            "TRANSFER"
+          ],
+          "example": "NONE"
+        },
+        "recvWindow": {
+          "type": "number",
+          "description": "The value cannot be greater than `60000`. Supports up to three decimal places of precision (e.g., 6000.346) so that microseconds may be specified.",
+          "format": "float",
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol",
+        "side",
+        "quantity",
+        "aboveType",
+        "belowType"
+      ],
+      "additionalProperties": false
+    },
+    "description": "New Order list - OCO (TRADE)\nSend in an one-cancels-the-other (OCO) pair, where activation of one\norder immediately cancels the other.\n\n- An OCO has 2 orders called the **above order** and **below order**.\n- One of the orders must be a `LIMIT_MAKER/TAKE_PROFIT/TAKE_PROFIT_LIMIT` order and the other must be `STOP_LOSS` or `STOP_LOSS_LIMIT` order.\n- Price restrictions\n  - If the OCO is on the `SELL` side:\n    - `LIMIT_MAKER/TAKE_PROFIT_LIMIT` `price` > Last Traded Price >  `STOP_LOSS/STOP_LOSS_LIMIT` `stopPrice`\n    - `TAKE_PROFIT stopPrice` > Last Traded Price > `STOP_LOSS/STOP_LOSS_LIMIT stopPrice`\n  - If the OCO is on the `BUY` side:\n    - `LIMIT_MAKER/TAKE_PROFIT_LIMIT price` < Last Traded Price < `stopPrice`\n    - `TAKE_PROFIT stopPrice` < Last Traded Price < `STOP_LOSS/STOP_LOSS_LIMIT stopPrice` * OCOs add **2 orders** to the `EXCHANGE_MAX_ORDERS` filter and the `MAX_NUM_ORDERS` filter.\n- OCOs add 2 orders to the `EXCHANGE_MAX_ORDERS` filter and the `MAX_NUM_ORDERS` filter.\n\n  1\n\nUnfilled Order Count: 2\n\nNotes:\n**Data Source:** Matching Engine"
+  },
+  {
+    "name": "spot.orderListOtoco",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BNBUSDT"
+        },
+        "listClientOrderId": {
+          "type": "string",
+          "description": "Arbitrary unique ID among open order lists. Automatically generated if not sent. A new order list with the same `listClientOrderId` is accepted only when the previous one is filled or completely expired. `listClientOrderId` is distinct from the `workingClientOrderId` and the `pendingClientOrderId`.",
+          "example": "RumwQpBaDctlUu5jyG5rs0"
+        },
+        "newOrderRespType": {
+          "type": "string",
+          "description": "Format of the JSON response. Supported values: [Order Response Type](/products/spot/enums#orderresponsetype)",
+          "enum": [
+            "ACK",
+            "RESULT",
+            "FULL"
+          ],
+          "example": "ACK"
+        },
+        "selfTradePreventionMode": {
+          "type": "string",
+          "description": "The allowed enums is dependent on what is configured on the symbol. Supported values: [STP Modes](/products/spot/enums#stpmodes)",
+          "enum": [
+            "NONE",
+            "EXPIRE_TAKER",
+            "EXPIRE_MAKER",
+            "EXPIRE_BOTH",
+            "DECREMENT",
+            "TRANSFER"
+          ],
+          "example": "NONE"
+        },
+        "workingType": {
+          "type": "string",
+          "description": "Supported values: `LIMIT`, `LIMIT_MAKER`",
+          "enum": [
+            "LIMIT",
+            "LIMIT_MAKER"
+          ],
+          "example": "LIMIT"
+        },
+        "workingSide": {
+          "type": "string",
+          "description": "Supported values: [Order Side](/products/spot/enums#side)",
+          "enum": [
+            "BUY",
+            "SELL"
+          ],
+          "example": "BUY"
+        },
+        "workingClientOrderId": {
+          "type": "string",
+          "description": "Arbitrary unique ID among open orders for the working order. Automatically generated if not sent.",
+          "example": "workingOrder1"
+        },
+        "workingPrice": {
+          "type": "number",
+          "format": "float",
+          "example": 1
+        },
+        "workingQuantity": {
+          "type": "number",
+          "description": "Sets the quantity for the working order.",
+          "format": "float",
+          "example": 1
+        },
+        "workingIcebergQty": {
+          "type": "number",
+          "description": "This can only be used if `workingTimeInForce` is `GTC`, or if `workingType` is `LIMIT_MAKER`.",
+          "format": "float",
+          "example": 1
+        },
+        "workingTimeInForce": {
+          "type": "string",
+          "description": "Supported values: [Time In Force](/products/spot/enums#timeinforce)",
+          "enum": [
+            "GTC",
+            "IOC",
+            "FOK"
+          ],
+          "example": "GTC"
+        },
+        "workingStrategyId": {
+          "type": "integer",
+          "description": "Arbitrary numeric value identifying the working order within an order strategy.",
+          "format": "int64",
+          "example": 1
+        },
+        "workingStrategyType": {
+          "type": "integer",
+          "description": "Arbitrary numeric value identifying the working order strategy. Values smaller than `1000000` are reserved and cannot be used.",
+          "example": 1
+        },
+        "workingPegPriceType": {
+          "type": "string",
+          "description": "See [Pegged Orders](/products/spot/faqs/pegged_orders)",
+          "enum": [
+            "PRIMARY_PEG",
+            "MARKET_PEG"
+          ],
+          "example": "PRIMARY_PEG"
+        },
+        "workingPegOffsetType": {
+          "type": "string",
+          "enum": [
+            "PRICE_LEVEL"
+          ],
+          "example": "PRICE_LEVEL"
+        },
+        "workingPegOffsetValue": {
+          "type": "integer",
+          "example": 1
+        },
+        "pendingSide": {
+          "type": "string",
+          "description": "Supported values: [Order Side](/products/spot/enums#side)",
+          "enum": [
+            "BUY",
+            "SELL"
+          ],
+          "example": "BUY"
+        },
+        "pendingQuantity": {
+          "type": "number",
+          "description": "Sets the quantity for the pending orders.",
+          "format": "float",
+          "example": 1
+        },
+        "pendingAboveType": {
+          "type": "string",
+          "description": "Supported values: `STOP_LOSS_LIMIT`, `STOP_LOSS`, `LIMIT_MAKER`, `TAKE_PROFIT`, `TAKE_PROFIT_LIMIT`",
+          "enum": [
+            "STOP_LOSS_LIMIT",
+            "STOP_LOSS",
+            "LIMIT_MAKER",
+            "TAKE_PROFIT",
+            "TAKE_PROFIT_LIMIT"
+          ],
+          "example": "STOP_LOSS_LIMIT"
+        },
+        "pendingAboveClientOrderId": {
+          "type": "string",
+          "description": "Arbitrary unique ID among open orders for the pending above order. Automatically generated if not sent.",
+          "example": "pendingAboveOrder1"
+        },
+        "pendingAbovePrice": {
+          "type": "number",
+          "description": "Can be used if `pendingAboveType` is `STOP_LOSS_LIMIT`, `LIMIT_MAKER`, or `TAKE_PROFIT_LIMIT` to specify the limit price.",
+          "format": "float",
+          "example": 1
+        },
+        "pendingAboveStopPrice": {
+          "type": "number",
+          "description": "Can be used if `pendingAboveType` is `STOP_LOSS`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT`, `TAKE_PROFIT_LIMIT`.",
+          "format": "float",
+          "example": 1
+        },
+        "pendingAboveTrailingDelta": {
+          "type": "number",
+          "description": "See [Trailing Stop order FAQ](/products/spot/faqs/trailing-stop-faq)",
+          "format": "float",
+          "example": 1
+        },
+        "pendingAboveIcebergQty": {
+          "type": "number",
+          "description": "This can only be used if `pendingAboveTimeInForce` is `GTC` or if `pendingAboveType` is `LIMIT_MAKER`.",
+          "format": "float",
+          "example": 1
+        },
+        "pendingAboveTimeInForce": {
+          "type": "string",
+          "description": "Required if `pendingAboveType` is `STOP_LOSS_LIMIT` or `TAKE_PROFIT_LIMIT`.",
+          "enum": [
+            "GTC",
+            "IOC",
+            "FOK"
+          ],
+          "example": "GTC"
+        },
+        "pendingAboveStrategyId": {
+          "type": "integer",
+          "description": "Arbitrary numeric value identifying the pending above order within an order strategy.",
+          "format": "int64",
+          "example": 1
+        },
+        "pendingAboveStrategyType": {
+          "type": "integer",
+          "description": "Arbitrary numeric value identifying the pending above order strategy. Values smaller than `1000000` are reserved and cannot be used.",
+          "example": 1
+        },
+        "pendingAbovePegPriceType": {
+          "type": "string",
+          "description": "See [Pegged Orders](/products/spot/faqs/pegged_orders)",
+          "enum": [
+            "PRIMARY_PEG",
+            "MARKET_PEG"
+          ],
+          "example": "PRIMARY_PEG"
+        },
+        "pendingAbovePegOffsetType": {
+          "type": "string",
+          "enum": [
+            "PRICE_LEVEL"
+          ],
+          "example": "PRICE_LEVEL"
+        },
+        "pendingAbovePegOffsetValue": {
+          "type": "integer",
+          "example": 1
+        },
+        "pendingBelowType": {
+          "type": "string",
+          "description": "Supported values: `STOP_LOSS`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT`, `TAKE_PROFIT_LIMIT`",
+          "enum": [
+            "STOP_LOSS",
+            "STOP_LOSS_LIMIT",
+            "TAKE_PROFIT",
+            "TAKE_PROFIT_LIMIT"
+          ],
+          "example": "STOP_LOSS"
+        },
+        "pendingBelowClientOrderId": {
+          "type": "string",
+          "description": "Arbitrary unique ID among open orders for the pending below order. Automatically generated if not sent.",
+          "example": "pendingBelowOrder1"
+        },
+        "pendingBelowPrice": {
+          "type": "number",
+          "description": "Can be used if `pendingBelowType` is `STOP_LOSS_LIMIT` or `TAKE_PROFIT_LIMIT` to specify the limit price.",
+          "format": "float",
+          "example": 1
+        },
+        "pendingBelowStopPrice": {
+          "type": "number",
+          "description": "Can be used if `pendingBelowType` is `STOP_LOSS`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT`, `TAKE_PROFIT_LIMIT`. Either `pendingBelowStopPrice` or `pendingBelowTrailingDelta` or both, must be specified.",
+          "format": "float",
+          "example": 1
+        },
+        "pendingBelowTrailingDelta": {
+          "type": "number",
+          "description": "See [Trailing Stop order FAQ](/products/spot/faqs/trailing-stop-faq)",
+          "format": "float",
+          "example": 1
+        },
+        "pendingBelowIcebergQty": {
+          "type": "number",
+          "description": "This can only be used if `pendingBelowTimeInForce` is `GTC`, or if `pendingBelowType` is `LIMIT_MAKER`.",
+          "format": "float",
+          "example": 1
+        },
+        "pendingBelowTimeInForce": {
+          "type": "string",
+          "description": "Required if `pendingBelowType` is `STOP_LOSS_LIMIT` or `TAKE_PROFIT_LIMIT`.",
+          "enum": [
+            "GTC",
+            "IOC",
+            "FOK"
+          ],
+          "example": "GTC"
+        },
+        "pendingBelowStrategyId": {
+          "type": "integer",
+          "description": "Arbitrary numeric value identifying the pending below order within an order strategy.",
+          "format": "int64",
+          "example": 1
+        },
+        "pendingBelowStrategyType": {
+          "type": "integer",
+          "description": "Arbitrary numeric value identifying the pending below order strategy. Values smaller than `1000000` are reserved and cannot be used.",
+          "example": 1
+        },
+        "pendingBelowPegPriceType": {
+          "type": "string",
+          "description": "See [Pegged Orders](/products/spot/faqs/pegged_orders)",
+          "enum": [
+            "PRIMARY_PEG",
+            "MARKET_PEG"
+          ],
+          "example": "PRIMARY_PEG"
+        },
+        "pendingBelowPegOffsetType": {
+          "type": "string",
+          "enum": [
+            "PRICE_LEVEL"
+          ],
+          "example": "PRICE_LEVEL"
+        },
+        "pendingBelowPegOffsetValue": {
+          "type": "integer",
+          "example": 1
+        },
+        "recvWindow": {
+          "type": "number",
+          "description": "The value cannot be greater than `60000`. Supports up to three decimal places of precision (e.g., 6000.346) so that microseconds may be specified.",
+          "format": "float",
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol",
+        "workingType",
+        "workingSide",
+        "workingPrice",
+        "workingQuantity",
+        "pendingSide",
+        "pendingQuantity",
+        "pendingAboveType"
+      ],
+      "additionalProperties": false
+    },
+    "description": "New Order list - OTOCO (TRADE)\nPlace an OTOCO.\n\n- An OTOCO (One-Triggers-One-Cancels-the-Other) is an order list comprised of 3 orders.\n- The first order is called the **working order** and must be `LIMIT` or `LIMIT_MAKER`. Initially, only the working order goes on the order book.\n  - The behavior of the working order is the same as the [OTO](#order-list-oto).\n- OTOCO has 2 pending orders (pending above and pending below), forming an OCO pair. The pending orders are only placed on the order book when the working order gets **fully filled**.\n  - The rules of the pending above and pending below follow the same rules as the [Order list OCO](#order-list-oco).\n- OTOCOs add **3 orders** to the `EXCHANGE_MAX_NUM_ORDERS` filter and `MAX_NUM_ORDERS` filter.\n\nUnfilled Order Count: 3\n\nNotes:\n**Data Source:** Matching Engine\n\n**Mandatory parameters based on `pendingAboveType`, `pendingBelowType` or `workingType`**\n\nDepending on the `pendingAboveType`/`pendingBelowType` or `workingType`, some optional parameters will become mandatory.\n\n|Type                                                       |Additional mandatory parameters|Additional information|\n|----                                                       |----                           |------\n|`workingType` = `LIMIT`                                    |`workingTimeInForce`           |\n|`pendingAboveType`= `LIMIT_MAKER`                                |`pendingAbovePrice`     |\n|`pendingAboveType` = `STOP_LOSS/TAKE_PROFIT`        |`pendingAboveStopPrice` and/or `pendingAboveTrailingDelta`|\n|`pendingAboveType=STOP_LOSS_LIMIT/TAKE_PROFIT_LIMIT` |`pendingAbovePrice`, `pendingAboveStopPrice` and/or `pendingAboveTrailingDelta`, `pendingAboveTimeInForce`|\n|`pendingBelowType`= `LIMIT_MAKER`                                |`pendingBelowPrice`          |\n|`pendingBelowType= STOP_LOSS/TAKE_PROFIT`         |`pendingBelowStopPrice` and/or `pendingBelowTrailingDelta`|\n|`pendingBelowType=STOP_LOSS_LIMIT/TAKE_PROFIT_LIMIT` |`pendingBelowPrice`, `pendingBelowStopPrice` and/or `pendingBelowTrailingDelta`, `pendingBelowTimeInForce`|"
+  },
+  {
+    "name": "spot.orderTest",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "computeCommissionRates": {
+          "type": "boolean",
+          "description": "Default: `false` <br> See [Commissions FAQ](/products/spot/faqs/commission_faq#test-order-diferences) to learn more.",
+          "example": false
+        },
+        "symbol": {
+          "type": "string",
+          "example": "BNBUSDT"
+        },
+        "side": {
+          "type": "string",
+          "description": "Please see [Enums](/products/spot/enums#side) for supported values.",
+          "enum": [
+            "BUY",
+            "SELL"
+          ],
+          "example": "BUY"
+        },
+        "type": {
+          "type": "string",
+          "description": "Please see [Enums](/products/spot/enums#ordertypes) for supported values.",
+          "enum": [
+            "MARKET",
+            "LIMIT",
+            "STOP_LOSS",
+            "STOP_LOSS_LIMIT",
+            "TAKE_PROFIT",
+            "TAKE_PROFIT_LIMIT",
+            "LIMIT_MAKER"
+          ],
+          "example": "MARKET"
+        },
+        "timeInForce": {
+          "type": "string",
+          "description": "Please see [Enums](/products/spot/enums#timeinforce) for supported values.",
+          "enum": [
+            "GTC",
+            "IOC",
+            "FOK"
+          ],
+          "example": "GTC"
+        },
+        "quantity": {
+          "type": "number",
+          "format": "float",
+          "example": 1
+        },
+        "quoteOrderQty": {
+          "type": "number",
+          "format": "float",
+          "example": 1
+        },
+        "price": {
+          "type": "number",
+          "format": "float",
+          "example": 400
+        },
+        "newClientOrderId": {
+          "type": "string",
+          "description": "A unique id among open orders. Automatically generated if not sent. Orders with the same `newClientOrderID` can be accepted only when the previous one is filled, otherwise the order will be rejected.",
+          "example": "myOrder1"
+        },
+        "strategyId": {
+          "type": "integer",
+          "format": "int64",
+          "example": 1
+        },
+        "strategyType": {
+          "type": "integer",
+          "description": "The value cannot be less than `1000000`.",
+          "example": 1
+        },
+        "stopPrice": {
+          "type": "number",
+          "description": "Used with `STOP_LOSS`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT`, and `TAKE_PROFIT_LIMIT` orders.",
+          "format": "float",
+          "example": 1
+        },
+        "trailingDelta": {
+          "type": "integer",
+          "description": "See [Trailing Stop order FAQ](/products/spot/faqs/trailing-stop-faq)",
+          "format": "int64",
+          "example": 1
+        },
+        "icebergQty": {
+          "type": "number",
+          "description": "Used with `LIMIT`, `STOP_LOSS_LIMIT`, and `TAKE_PROFIT_LIMIT` to create an iceberg order.",
+          "format": "float",
+          "example": 1
+        },
+        "newOrderRespType": {
+          "type": "string",
+          "description": "Set the response JSON. `ACK`, `RESULT`, or `FULL`; `MARKET` and `LIMIT` order types default to `FULL`, all other orders default to `ACK`.",
+          "enum": [
+            "ACK",
+            "RESULT",
+            "FULL"
+          ],
+          "example": "ACK"
+        },
+        "selfTradePreventionMode": {
+          "type": "string",
+          "description": "The allowed enums is dependent on what is configured on the symbol. Supported values: [STP Modes](/products/spot/enums#stpmodes)",
+          "enum": [
+            "NONE",
+            "EXPIRE_TAKER",
+            "EXPIRE_MAKER",
+            "EXPIRE_BOTH",
+            "DECREMENT",
+            "TRANSFER"
+          ],
+          "example": "NONE"
+        },
+        "pegPriceType": {
+          "type": "string",
+          "description": "`PRIMARY_PEG` or `MARKET_PEG`. See [Pegged Orders](/products/spot/faqs/pegged_orders)",
+          "enum": [
+            "PRIMARY_PEG",
+            "MARKET_PEG"
+          ],
+          "example": "PRIMARY_PEG"
+        },
+        "pegOffsetValue": {
+          "type": "integer",
+          "description": "Price level for pegging (max: 100). See [Pegged Orders](/products/spot/faqs/pegged_orders)",
+          "example": 1
+        },
+        "pegOffsetType": {
+          "type": "string",
+          "description": "Only `PRICE_LEVEL` is supported. See [Pegged Orders](/products/spot/faqs/pegged_orders)",
+          "enum": [
+            "PRICE_LEVEL"
+          ],
+          "example": "PRICE_LEVEL"
+        },
+        "recvWindow": {
+          "type": "number",
+          "description": "The value cannot be greater than `60000`. Supports up to three decimal places of precision (e.g., 6000.346) so that microseconds may be specified.",
+          "format": "float",
+          "example": 5000
+        }
+      },
+      "required": [
+        "symbol",
+        "side",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "description": "Test new order (TRADE)\nTest new order creation and signature/recvWindow long.\n\nCreates and validates a new order but does not send it into the matching\nengine.\n\nNotes:\n**Data Source:** Memory"
+  },
+  {
+    "name": "spot.referencePrice",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "example": "BNBUSDT"
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "additionalProperties": false
+    },
+    "description": "Query Reference Price\nQuery the reference price for a symbol.\n\nNotes:\n**Data Source:** Memory"
+  },
+  {
+    "name": "spot.tickerBookTicker",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Parameter symbol and symbols cannot be used in combination.\nIf neither parameter is sent, `bookTickers` for all symbols will be returned in an array.",
+          "example": "BNBUSDT"
+        },
+        "symbols": {
+          "type": "array",
+          "description": "Parameter symbol and symbols cannot be used in combination.\nIf neither parameter is sent, `bookTickers` for all symbols will be returned in an array.\nExamples of accepted format for the symbols parameter: [\"BTCUSDT\",\"BNBUSDT\"] or %5B%22BTCUSDT%22,%22BNBUSDT%22%5D",
+          "example": [
+            "BTCUSDT",
+            "BNBUSDT"
+          ],
+          "items": {
+            "type": "string",
+            "example": "BTCUSDT"
+          }
+        },
+        "symbolStatus": {
+          "type": "string",
+          "description": "Filters for symbols that have this `tradingStatus`.\nFor a single symbol, a status mismatch returns error `-1220 SYMBOL_DOES_NOT_MATCH_STATUS`.\nFor multiple or all symbols, non-matching ones are simply excluded from the response.",
+          "enum": [
+            "TRADING",
+            "HALT",
+            "BREAK"
+          ],
+          "example": "TRADING"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Symbol order book ticker\nBest price/qty on the order book for a symbol or symbols.\n\nNotes:\n**Data Source:** Memory"
+  },
+  {
+    "name": "spot.tickerPrice",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Parameter symbol and symbols cannot be used in combination.\nIf neither parameter is sent, prices for all symbols will be returned in an array.",
+          "example": "BNBUSDT"
+        },
+        "symbols": {
+          "type": "array",
+          "description": "Parameter symbol and symbols cannot be used in combination.\nIf neither parameter is sent, prices for all symbols will be returned in an array.\nExamples of accepted format for the symbols parameter: [\"BTCUSDT\",\"BNBUSDT\"] or %5B%22BTCUSDT%22,%22BNBUSDT%22%5D",
+          "example": [
+            "BTCUSDT",
+            "BNBUSDT"
+          ],
+          "items": {
+            "type": "string",
+            "example": "BTCUSDT"
+          }
+        },
+        "symbolStatus": {
+          "type": "string",
+          "description": "Filters for symbols that have this `tradingStatus`.\nFor a single symbol, a status mismatch returns error `-1220 SYMBOL_DOES_NOT_MATCH_STATUS`.\nFor multiple or all symbols, non-matching ones are simply excluded from the response.",
+          "enum": [
+            "TRADING",
+            "HALT",
+            "BREAK"
+          ],
+          "example": "TRADING"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "description": "Symbol price ticker\nLatest price for a symbol or symbols.\n\nNotes:\n**Data Source:** Memory"
+  }
+]
