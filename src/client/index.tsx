@@ -258,52 +258,194 @@ function News({ rev, nav }: Context) {
     </>
   )
 }
-function Alerts({ m, s, run, status }: Context) {
+function Alerts({ m, s, run, status, go }: Context) {
+  const [tab, setTab] = useState<'hooks' | 'alerts'>('hooks')
   const [rule, R] = useState('above'),
     [threshold, T] = useState('')
+  const qMode = status.quant?.mode || 'manual'
+  const plans: Dict[] = status.quantSummary?.activePlans ?? []
+  const hooks: Dict[] = status.quantSummary?.hooks ?? []
+  const outbox: Dict[] = status.quantSummary?.outbox ?? []
+  const sessionTokens: Dict[] = status.quantSummary?.sessionTokens ?? []
+
   return (
     <>
-      <h3>行情提醒</h3>
-      <small>仅在 DSH 运行、数据有效时监控。首次采样建立基准，价格穿越后通知。</small>
-      <div className="row">
-        <select value={rule} onChange={(e) => R(e.target.value)}>
-          {Object.entries(intervalLabel).map(([k, l]) => (
-            <option key={k} value={k}>
-              {l}
-            </option>
-          ))}
-        </select>
-        <input value={threshold} inputMode="decimal" placeholder="阈值" onChange={(e) => T(e.target.value)} />
+      <div className="between">
+        <h3>提醒与唤醒</h3>
+        <small>
+          {qMode === 'live' ? '● AI 实盘 UM' : qMode === 'paper' ? '● AI 模拟盘' : '手动模式'}
+        </small>
       </div>
-      <button
-        className="accent"
-        disabled={!threshold}
-        onClick={() =>
-          run(async () => {
-            await api('alert_manage', { action: 'add', market: m, symbol: s, rule, threshold })
-            T('')
-          }, '提醒已保存')
-        }
-      >
-        为 {s} 添加提醒
-      </button>
-      {status.alerts?.map((a: Dict) => (
-        <div className="between line" key={a.id}>
-          <span>
-            {a.symbol} · {a.market === 'um' ? '合约' : '现货'}
-            <br />
-            {(intervalLabel as Dict)[a.rule]} {a.threshold}
-            <br />
-            <small>
-              {a.fired
-                ? (['above', 'below'].includes(a.rule) ? '上次触发，继续监测 ' : '已触发 ') +
-                  time(a.fired, true)
-                : '等待触发'}
-            </small>
-          </span>
-          <button onClick={() => run(() => api('alert_manage', { action: 'remove', id: a.id }))}>删除</button>
+      <Options
+        value={tab}
+        items={{ hooks: 'AI 唤醒与计划', alerts: '桌面价格提醒' }}
+        onChange={(v) => setTab(v as 'hooks' | 'alerts')}
+      />
+      {tab === 'hooks' ? (
+        <div className="bnStack">
+          {qMode === 'manual' && (
+            <div className="card">
+              <small>当前为「手动确认」模式。如需运行零 Token 盯盘与自主交易计划，可在设置中切换至模拟盘或实盘。</small>
+              <button className="sub" onClick={() => go('设置', {})}>
+                前往设置
+              </button>
+            </div>
+          )}
+          <div className="between">
+            <b>活跃交易计划 · {plans.length}</b>
+            {qMode !== 'manual' && (
+              <button
+                className="sub"
+                onClick={() => run(() => api('trade_plan', { action: 'reconcile' }), '已完成计划与持仓对账')}
+              >
+                立即对账
+              </button>
+            )}
+          </div>
+          {!plans.length && <small className="quiet">当前环境下暂无运行中的交易计划</small>}
+          {plans.map((p) => (
+            <div className="card bnStack" key={p.planId}>
+              <div className="between">
+                <b>
+                  {p.symbol} · {p.side} ({p.leverage}×)
+                </b>
+                <span className="bnTag">{p.status}</span>
+              </div>
+              <small>
+                策略 {p.strategyId}@{p.strategyVersion} · 成交 {p.filledQty}/{p.targetQty} @{' '}
+                {p.avgEntryPrice || p.entryPrice || '市价'}
+              </small>
+              <small>
+                止损保护 {p.stopLossPrice}
+                {p.takeProfitPrice ? ` · 止盈 ${p.takeProfitPrice}` : ''} · MFE {fmt(p.mfeUsdt, 2)} / MAE{' '}
+                {fmt(p.maeUsdt, 2)}
+              </small>
+              {p.lastError && <small className="warn">{p.lastError}</small>}
+              <div className="row">
+                {Number(p.filledQty) > Number(p.closedQty) ? (
+                  <button
+                    onClick={() =>
+                      run(() => api('trade_plan', { action: 'close', planId: p.planId, reason: 'MANUAL_PANEL_CLOSE' }), '已执行平仓')
+                    }
+                  >
+                    市价平仓
+                  </button>
+                ) : (
+                  <button
+                    className="sub"
+                    onClick={() =>
+                      run(() => api('trade_plan', { action: 'cancel', planId: p.planId, reason: 'MANUAL_PANEL_CANCEL' }), '已撤销未成交入场单')
+                    }
+                  >
+                    撤销挂单
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+
+          <b>零 Token 唤醒哨兵 (Hooks) · {hooks.filter((h) => h.status === 'active').length} 盯盘中</b>
+          {!hooks.length && <small className="quiet">Agent 尚未注册唤醒 Hook</small>}
+          {hooks.map((h) => (
+            <div className="card bnStack" key={h.id}>
+              <div className="between">
+                <b>
+                  {h.symbol} · {h.kind.toUpperCase()} ({h.interval})
+                </b>
+                <span className="bnTag">{h.status}</span>
+              </div>
+              <small>{h.prompt}</small>
+              {h.lastEvalDetail && <small className="quiet">最近求值: {h.lastEvalDetail}</small>}
+              <div className="row">
+                {h.status === 'active' ? (
+                  <button className="sub" onClick={() => run(() => api('hook_manage', { action: 'pause', id: h.id }))}>
+                    暂停
+                  </button>
+                ) : h.status === 'paused' ? (
+                  <button className="sub" onClick={() => run(() => api('hook_manage', { action: 'resume', id: h.id }))}>
+                    恢复
+                  </button>
+                ) : null}
+                <button className="sub" onClick={() => run(() => api('hook_manage', { action: 'remove', id: h.id }))}>
+                  移除
+                </button>
+              </div>
+            </div>
+          ))}
+
+          {sessionTokens.length > 0 && (
+            <div className="card bnStack">
+              <b>会话上下文遥测（仅软提示，不拦截唤醒）</b>
+              {sessionTokens.map((t) => {
+                const used = t.pressureTokens ?? t.totalTokens ?? 0
+                return (
+                  <small key={t.sessionId}>
+                    会话 {String(t.sessionId).slice(0, 8)} · ~{fmt(used, 0)} Tokens
+                    {t.contextWindow ? ` / ${fmt(t.contextWindow, 0)} (${t.ratioPct ?? '?'}%)` : ''}
+                    {t.ratioPct != null && t.ratioPct >= 75 ? ' · 建议空闲时 /compact' : ''}
+                  </small>
+                )
+              })}
+            </div>
+          )}
+
+          {outbox.length > 0 && (
+            <details>
+              <summary>最近唤醒投递队列 ({outbox.length})</summary>
+              {outbox.map((o) => (
+                <div className="line" key={o.id}>
+                  <small>
+                    [{o.status}] {time(o.createdAt, true)} · {o.summary}
+                  </small>
+                </div>
+              ))}
+            </details>
+          )}
         </div>
-      ))}
+      ) : (
+        <>
+          <small>仅在 DSH 运行、数据有效时监控。首次采样建立基准，价格穿越后发送桌面通知。</small>
+          <div className="row">
+            <select value={rule} onChange={(e) => R(e.target.value)}>
+              {Object.entries(intervalLabel).map(([k, l]) => (
+                <option key={k} value={k}>
+                  {l}
+                </option>
+              ))}
+            </select>
+            <input value={threshold} inputMode="decimal" placeholder="阈值" onChange={(e) => T(e.target.value)} />
+          </div>
+          <button
+            className="accent"
+            disabled={!threshold}
+            onClick={() =>
+              run(async () => {
+                await api('alert_manage', { action: 'add', market: m, symbol: s, rule, threshold })
+                T('')
+              }, '提醒已保存')
+            }
+          >
+            为 {s} 添加提醒
+          </button>
+          {status.alerts?.map((a: Dict) => (
+            <div className="between line" key={a.id}>
+              <span>
+                {a.symbol} · {a.market === 'um' ? '合约' : '现货'}
+                <br />
+                {(intervalLabel as Dict)[a.rule]} {a.threshold}
+                <br />
+                <small>
+                  {a.fired
+                    ? (['above', 'below'].includes(a.rule) ? '上次触发，继续监测 ' : '已触发 ') +
+                      time(a.fired, true)
+                    : '等待触发'}
+                </small>
+              </span>
+              <button onClick={() => run(() => api('alert_manage', { action: 'remove', id: a.id }))}>删除</button>
+            </div>
+          ))}
+        </>
+      )}
     </>
   )
 }

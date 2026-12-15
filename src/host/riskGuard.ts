@@ -1,0 +1,432 @@
+import { Decimal } from 'decimal.js'
+import type { Store } from './store'
+import { check } from './rules'
+import type { Dict } from '../shared/model'
+
+export type QuantAuthMode = 'manual' | 'paper' | 'live'
+
+export type QuantAuthConfig = {
+  mode: QuantAuthMode
+  boundLiveUid: string
+  paused: boolean
+  symbolWhitelist: string[]
+  maxLeverage: number
+  maxRiskPerTradeUsdt: number
+  maxSymbolExposureUsdt: number
+  maxTotalExposureUsdt: number
+  maxDailyLossUsdt: number
+  cooldownMs: number
+  maxDailyWakeups: number
+  workspacePath: string
+}
+
+export const QUANT_AUTH_PREF_KEY = 'quantAuthConfig'
+
+export function defaultQuantAuthConfig(): QuantAuthConfig {
+  return {
+    mode: 'manual',
+    boundLiveUid: '',
+    paused: false,
+    symbolWhitelist: ['BTCUSDT', 'ETHUSDT'],
+    maxLeverage: 5,
+    maxRiskPerTradeUsdt: 25,
+    maxSymbolExposureUsdt: 500,
+    maxTotalExposureUsdt: 1000,
+    maxDailyLossUsdt: 60,
+    cooldownMs: 5000,
+    // 0 = unlimited daily wakeups (cost control relies on event-driven hooks rather than throttling the Agent)
+    maxDailyWakeups: 0,
+    // Unbound by default so unconfigured instances and automated tests never pollute user directories
+    workspacePath: '',
+  }
+}
+
+export class AccountMutex {
+  private queues = new Map<string, Promise<unknown>>()
+
+  async run<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const prev = this.queues.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.then(() => gate, () => gate)
+    this.queues.set(key, tail)
+    await prev.catch(() => {})
+    try {
+      return await work()
+    } finally {
+      release()
+      if (this.queues.get(key) === tail) this.queues.delete(key)
+    }
+  }
+}
+
+export type OpenRiskCheckInput = {
+  envKey: string
+  symbol: string
+  side: 'LONG' | 'SHORT'
+  hedgeMode: boolean
+  entryRefPrice: number
+  stopLossPrice: number
+  takeProfitPrice?: number
+  finalQty: string
+  leverage: number
+  quoteAgeMs: number
+  existingPositions: { symbol: string; side: 'LONG' | 'SHORT'; qty: string; markPrice: number }[]
+  openEntryOrders: { symbol: string; side: 'BUY' | 'SELL'; remainingQty: string; price: number }[]
+  dailyNetPnlUsdt: number
+  now?: number
+}
+
+export function utc8DayKey(ms = Date.now()): string {
+  return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10)
+}
+
+export function utc8DayStartMs(ms = Date.now()): number {
+  const dayStr = utc8DayKey(ms)
+  return Date.parse(`${dayStr}T00:00:00.000Z`) - 8 * 3600_000
+}
+
+export class RiskGuard {
+  readonly mutex = new AccountMutex()
+  private lastOpenTime = new Map<string, number>()
+
+  constructor(private readonly store: Store) {}
+
+  get config(): QuantAuthConfig {
+    // Deliberately ignores legacy 'extraConfirmation' so upgrading from <=3.1.x always defaults to 'manual'.
+    const saved = this.store.get<Partial<QuantAuthConfig> | null>(QUANT_AUTH_PREF_KEY, null)
+    const base = defaultQuantAuthConfig()
+    if (!saved || typeof saved !== 'object') return base
+    const mode: QuantAuthMode =
+      saved.mode === 'paper' || saved.mode === 'live' || saved.mode === 'manual' ? saved.mode : 'manual'
+    return {
+      mode,
+      boundLiveUid: typeof saved.boundLiveUid === 'string' ? saved.boundLiveUid : '',
+      paused: Boolean(saved.paused),
+      symbolWhitelist: Array.isArray(saved.symbolWhitelist)
+        ? saved.symbolWhitelist.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
+        : base.symbolWhitelist,
+      maxLeverage: Number.isSafeInteger(saved.maxLeverage) && saved.maxLeverage! >= 1 ? saved.maxLeverage! : base.maxLeverage,
+      maxRiskPerTradeUsdt:
+        typeof saved.maxRiskPerTradeUsdt === 'number' && Number.isFinite(saved.maxRiskPerTradeUsdt) && saved.maxRiskPerTradeUsdt >= 0
+          ? saved.maxRiskPerTradeUsdt
+          : base.maxRiskPerTradeUsdt,
+      maxSymbolExposureUsdt:
+        typeof saved.maxSymbolExposureUsdt === 'number' && Number.isFinite(saved.maxSymbolExposureUsdt) && saved.maxSymbolExposureUsdt >= 0
+          ? saved.maxSymbolExposureUsdt
+          : base.maxSymbolExposureUsdt,
+      maxTotalExposureUsdt:
+        typeof saved.maxTotalExposureUsdt === 'number' && Number.isFinite(saved.maxTotalExposureUsdt) && saved.maxTotalExposureUsdt >= 0
+          ? saved.maxTotalExposureUsdt
+          : base.maxTotalExposureUsdt,
+      maxDailyLossUsdt:
+        typeof saved.maxDailyLossUsdt === 'number' && Number.isFinite(saved.maxDailyLossUsdt) && saved.maxDailyLossUsdt >= 0
+          ? saved.maxDailyLossUsdt
+          : base.maxDailyLossUsdt,
+      cooldownMs:
+        Number.isSafeInteger(saved.cooldownMs) && saved.cooldownMs! >= 0 ? saved.cooldownMs! : base.cooldownMs,
+      maxDailyWakeups:
+        Number.isSafeInteger(saved.maxDailyWakeups) && saved.maxDailyWakeups! >= 0
+          ? saved.maxDailyWakeups!
+          : base.maxDailyWakeups,
+      workspacePath: typeof saved.workspacePath === 'string' ? saved.workspacePath.trim() : base.workspacePath,
+    }
+  }
+
+  updateFromPanel(patch: Dict, liveAccount: { connected: boolean; uid?: string }): QuantAuthConfig {
+    check(patch && typeof patch === 'object' && !Array.isArray(patch), '风控配置格式无效')
+    const cur = this.config
+    const nextMode: QuantAuthMode =
+      patch.mode !== undefined
+        ? (() => {
+            check(['manual', 'paper', 'live'].includes(String(patch.mode)), '交易授权模式无效')
+            return patch.mode as QuantAuthMode
+          })()
+        : cur.mode
+
+    let boundLiveUid = cur.boundLiveUid
+    const activatingLive = nextMode === 'live' && (cur.mode !== 'live' || patch.rebindLive === true || !cur.boundLiveUid)
+    if (activatingLive) {
+      check(
+        liveAccount.connected && typeof liveAccount.uid === 'string' && /^[1-9]\d*$/.test(liveAccount.uid),
+        '开启 AI 实盘自主交易前，请先连接币安账户并完成真实 UID 核实',
+      )
+      boundLiveUid = liveAccount.uid
+    } else if (nextMode === 'live') {
+      // P0-7: Already in live mode — NEVER silently rebind boundLiveUid to a newly connected account!
+      // Always allow setting paused=true (even when disconnected or UID mismatched),
+      // but reject unpausing (paused=false) when disconnected or connected to a different UID.
+      if (patch.paused === false) {
+        check(
+          liveAccount.connected && liveAccount.uid === cur.boundLiveUid,
+          `当前连接账户（${liveAccount.uid || '未连接'}）与已绑定的实盘 UID（${cur.boundLiveUid}）不一致，无法恢复实盘开仓`,
+        )
+      }
+    } else if (patch.unbindLive === true) {
+      boundLiveUid = ''
+    }
+
+    const num = (v: unknown, fallback: number, label: string, min = 0, max = 1e9) => {
+      if (v === undefined) return fallback
+      const n = Number(v)
+      check(Number.isFinite(n) && n >= min && n <= max, `${label} 须在 ${min} 至 ${max} 之间`)
+      return n
+    }
+
+    const intNum = (v: unknown, fallback: number, label: string, min = 0, max = 125) => {
+      if (v === undefined) return fallback
+      const n = Number(v)
+      check(Number.isSafeInteger(n) && n >= min && n <= max, `${label} 须为 ${min} 至 ${max} 的整数`)
+      return n
+    }
+
+    const whitelist =
+      patch.symbolWhitelist !== undefined
+        ? (Array.isArray(patch.symbolWhitelist)
+            ? patch.symbolWhitelist
+            : String(patch.symbolWhitelist || '')
+                .split(/[\s,;，；]+/)
+          )
+            .map((s: unknown) => String(s).trim().toUpperCase())
+            .filter(Boolean)
+        : cur.symbolWhitelist
+
+    for (const sym of whitelist) {
+      check(/^[A-Z0-9_]{4,24}$/.test(sym), `无效交易对白名单项: ${sym}`)
+    }
+
+    const updated: QuantAuthConfig = {
+      mode: nextMode,
+      boundLiveUid,
+      paused: patch.paused !== undefined ? Boolean(patch.paused) : cur.paused,
+      symbolWhitelist: [...new Set(whitelist)],
+      maxLeverage: intNum(patch.maxLeverage, cur.maxLeverage, '最大杠杆', 1, 125),
+      maxRiskPerTradeUsdt: num(patch.maxRiskPerTradeUsdt, cur.maxRiskPerTradeUsdt, '单笔最大止损风险'),
+      maxSymbolExposureUsdt: num(patch.maxSymbolExposureUsdt, cur.maxSymbolExposureUsdt, '单币最大敞口'),
+      maxTotalExposureUsdt: num(patch.maxTotalExposureUsdt, cur.maxTotalExposureUsdt, '账户总敞口上限'),
+      maxDailyLossUsdt: num(patch.maxDailyLossUsdt, cur.maxDailyLossUsdt, '单日亏损熔断额'),
+      cooldownMs: intNum(patch.cooldownMs, cur.cooldownMs, '开仓冷却毫秒', 0, 3600_000),
+      maxDailyWakeups: intNum(patch.maxDailyWakeups, cur.maxDailyWakeups, '每日最大唤醒次数', 0, 100_000),
+      workspacePath:
+        patch.workspacePath !== undefined ? String(patch.workspacePath).trim() : cur.workspacePath,
+    }
+    this.store.set(QUANT_AUTH_PREF_KEY, updated)
+    return updated
+  }
+
+  setPaused(paused: boolean): QuantAuthConfig {
+    const cur = this.config
+    if (cur.paused === paused) return cur
+    const updated: QuantAuthConfig = { ...cur, paused }
+    this.store.set(QUANT_AUTH_PREF_KEY, updated)
+    return updated
+  }
+
+  isCircuitBroken(dailyNetPnlUsdt: number): boolean {
+    const cfg = this.config
+    return cfg.paused || (cfg.maxDailyLossUsdt > 0 && dailyNetPnlUsdt <= -cfg.maxDailyLossUsdt)
+  }
+
+  validateOpenPlan(input: OpenRiskCheckInput): {
+    plannedLossUsdt: number
+    orderNotionalUsdt: number
+    symbolExposureAfterUsdt: number
+    totalExposureAfterUsdt: number
+  } {
+    const cfg = this.config
+    const now = input.now ?? Date.now()
+    check(cfg.mode !== 'manual', '当前处于「手动确认」模式，AI 自主交易已关闭')
+    check(!cfg.paused, '硬风控已开启「紧急暂停」，当前禁止 AI 开新仓')
+
+    const sym = input.symbol.trim().toUpperCase()
+    check(/^[A-Z0-9_]+$/.test(sym), '无效交易对')
+    if (cfg.symbolWhitelist.length > 0) {
+      check(cfg.symbolWhitelist.includes(sym), `硬风控拦截：${sym} 不在允许自动交易的白名单内`)
+    }
+
+    check(
+      Number.isFinite(input.entryRefPrice) &&
+        input.entryRefPrice > 0 &&
+        Number.isFinite(input.quoteAgeMs) &&
+        input.quoteAgeMs >= 0 &&
+        input.quoteAgeMs < 10_000,
+      '硬风控拦截：实时行情或标记价缺失/已过期（超过 10 秒），拒绝开仓',
+    )
+
+    check(
+      Number.isSafeInteger(input.leverage) && input.leverage >= 1 && input.leverage <= cfg.maxLeverage,
+      `硬风控拦截：杠杆 ${input.leverage}× 超过上限 ${cfg.maxLeverage}×`,
+    )
+
+    // P0-2: One-way mode reverse position & reverse pending entry interception
+    if (!input.hedgeMode) {
+      const oppPos = input.existingPositions.find(
+        (p) => p.symbol === sym && p.side !== input.side && new Decimal(p.qty || 0).abs().gt(0),
+      )
+      check(
+        !oppPos,
+        `硬风控拦截：单向持仓模式下 ${sym} 已持有反向 ${oppPos?.side} 仓位（${oppPos?.qty}），请先通过 close 平仓后再反向开仓`,
+      )
+      const oppOrderSide = input.side === 'LONG' ? 'SELL' : 'BUY'
+      const oppEntry = input.openEntryOrders.find(
+        (o) => o.symbol === sym && o.side === oppOrderSide && new Decimal(o.remainingQty || 0).abs().gt(0),
+      )
+      check(
+        !oppEntry,
+        `硬风控拦截：单向持仓模式下 ${sym} 存在未成交的反向开仓挂单，请先撤销后再开反向计划`,
+      )
+    }
+
+    // Aligned A2 policy: circuit-break strictly on realized + current floating daily loss at entry time
+    if (cfg.maxDailyLossUsdt > 0) {
+      check(
+        input.dailyNetPnlUsdt > -cfg.maxDailyLossUsdt,
+        `硬风控熔断：当日累计净盈亏 ${input.dailyNetPnlUsdt.toFixed(2)} USDT 已触及亏损红线 -${cfg.maxDailyLossUsdt} USDT`,
+      )
+    }
+
+    const coolKey = `${input.envKey}:${sym}:${input.side}`
+    const prevTs = this.lastOpenTime.get(coolKey) ?? 0
+    if (cfg.cooldownMs > 0) {
+      check(now - prevTs >= cfg.cooldownMs, `硬风控拦截：${sym} 同方向开仓冷却中，请避免重复提交`)
+    }
+
+    const qty = new Decimal(input.finalQty)
+    check(qty.isFinite() && qty.gt(0), '硬风控拦截：换算后下单数量必须大于 0')
+    const entry = new Decimal(input.entryRefPrice)
+    const sl = new Decimal(input.stopLossPrice)
+    check(sl.isFinite() && sl.gt(0), '硬风控拦截：开仓计划必须附带有效的止损价 stopLossPrice')
+
+    if (input.side === 'LONG') {
+      check(sl.lt(entry), '硬风控拦截：多单止损价必须低于入场参考价')
+      if (input.takeProfitPrice != null) {
+        check(
+          Number.isFinite(input.takeProfitPrice) && new Decimal(input.takeProfitPrice).gt(entry),
+          '硬风控拦截：多单止盈价必须高于入场参考价',
+        )
+      }
+    } else {
+      check(sl.gt(entry), '硬风控拦截：空单止损价必须高于入场参考价')
+      if (input.takeProfitPrice != null) {
+        check(
+          Number.isFinite(input.takeProfitPrice) && new Decimal(input.takeProfitPrice).lt(entry),
+          '硬风控拦截：空单止盈价必须低于入场参考价',
+        )
+      }
+    }
+
+    const orderNotional = entry.mul(qty)
+    const estRoundTripFee = entry.plus(sl).mul(qty).mul('0.0005')
+    const plannedLoss = entry.minus(sl).abs().mul(qty).plus(estRoundTripFee)
+
+    if (cfg.maxRiskPerTradeUsdt > 0) {
+      check(
+        plannedLoss.lte(cfg.maxRiskPerTradeUsdt),
+        `硬风控拦截：单笔计划止损亏损（含预估手续费）为 ${plannedLoss.toFixed(2)} USDT，超过上限 ${cfg.maxRiskPerTradeUsdt} USDT`,
+      )
+    }
+
+    let existingTotal = new Decimal(0)
+    let existingSymbol = new Decimal(0)
+    for (const p of input.existingPositions) {
+      const pQty = new Decimal(p.qty || 0).abs()
+      if (pQty.isZero()) continue
+      const n = pQty.mul(p.markPrice > 0 ? p.markPrice : input.entryRefPrice)
+      existingTotal = existingTotal.plus(n)
+      if (p.symbol === sym) existingSymbol = existingSymbol.plus(n)
+    }
+    for (const o of input.openEntryOrders) {
+      const oQty = new Decimal(o.remainingQty || 0).abs()
+      if (oQty.isZero() || !(o.price > 0)) continue
+      const n = oQty.mul(o.price)
+      existingTotal = existingTotal.plus(n)
+      if (o.symbol === sym) existingSymbol = existingSymbol.plus(n)
+    }
+
+    const symbolAfter = existingSymbol.plus(orderNotional)
+    const totalAfter = existingTotal.plus(orderNotional)
+
+    if (cfg.maxSymbolExposureUsdt > 0) {
+      check(
+        symbolAfter.lte(cfg.maxSymbolExposureUsdt),
+        `硬风控拦截：${sym} 累计名义敞口（含持仓与未成交开仓单）将达 ${symbolAfter.toFixed(2)} USDT，超过单币上限 ${cfg.maxSymbolExposureUsdt} USDT`,
+      )
+    }
+    if (cfg.maxTotalExposureUsdt > 0) {
+      check(
+        totalAfter.lte(cfg.maxTotalExposureUsdt),
+        `硬风控拦截：账户总名义敞口（含全部持仓与未成交开仓单）将达 ${totalAfter.toFixed(2)} USDT，超过总上限 ${cfg.maxTotalExposureUsdt} USDT`,
+      )
+    }
+
+    return {
+      plannedLossUsdt: Number(plannedLoss.toFixed(4)),
+      orderNotionalUsdt: Number(orderNotional.toFixed(4)),
+      symbolExposureAfterUsdt: Number(symbolAfter.toFixed(4)),
+      totalExposureAfterUsdt: Number(totalAfter.toFixed(4)),
+    }
+  }
+
+  recordOpenCommitted(envKey: string, symbol: string, side: 'LONG' | 'SHORT', now = Date.now()) {
+    this.lastOpenTime.set(`${envKey}:${symbol.trim().toUpperCase()}:${side}`, now)
+  }
+
+  validateModifyProtection(args: {
+    side: 'LONG' | 'SHORT'
+    entryPrice: number
+    riskQty: string
+    currentStopLoss: number
+    newStopLoss?: number
+    newTakeProfit?: number
+    markPrice: number
+    dailyNetPnlUsdt: number
+  }) {
+    check(args.markPrice > 0, '无法获取有效标记价以校验新保护位')
+    const cfg = this.config
+    const restricted = this.isCircuitBroken(args.dailyNetPnlUsdt)
+    if (args.newStopLoss != null) {
+      check(Number.isFinite(args.newStopLoss) && args.newStopLoss > 0, '新止损价无效')
+      if (args.side === 'LONG') {
+        check(args.newStopLoss < args.markPrice, '多单新止损价必须低于当前标记价，否则将立即触发')
+        if (restricted) {
+          check(
+            args.newStopLoss >= args.currentStopLoss,
+            '硬风控拦截：暂停或日亏熔断期间仅允许上移收紧多单止损，禁止放宽风险',
+          )
+        }
+      } else {
+        check(args.newStopLoss > args.markPrice, '空单新止损价必须高于当前标记价，否则将立即触发')
+        if (restricted) {
+          check(
+            args.newStopLoss <= args.currentStopLoss,
+            '硬风控拦截：暂停或日亏熔断期间仅允许下移收紧空单止损，禁止放宽风险',
+          )
+        }
+      }
+
+      // P0-5: Always enforce single-trade maxRiskPerTradeUsdt when modifying stop-loss!
+      // If newStopLoss is already in profit/breakeven relative to entryPrice, directional stop risk is 0 (allowed).
+      const qty = new Decimal(args.riskQty || 0)
+      if (cfg.maxRiskPerTradeUsdt > 0 && args.entryPrice > 0 && qty.gt(0)) {
+        const entry = new Decimal(args.entryPrice)
+        const sl = new Decimal(args.newStopLoss)
+        const lossPerUnit = args.side === 'LONG' ? entry.minus(sl) : sl.minus(entry)
+        if (lossPerUnit.gt(0)) {
+          const estRoundTripFee = entry.plus(sl).mul(qty).mul('0.0005')
+          const plannedLoss = lossPerUnit.mul(qty).plus(estRoundTripFee)
+          check(
+            plannedLoss.lte(cfg.maxRiskPerTradeUsdt),
+            `硬风控拦截：修改后单笔计划止损亏损（含预估手续费）将达 ${plannedLoss.toFixed(2)} USDT，超过上限 ${cfg.maxRiskPerTradeUsdt} USDT`,
+          )
+        }
+      }
+    }
+    if (args.newTakeProfit != null) {
+      check(Number.isFinite(args.newTakeProfit) && args.newTakeProfit > 0, '新止盈价无效')
+      if (args.side === 'LONG') check(args.newTakeProfit > args.markPrice, '多单止盈价必须高于当前标记价')
+      else check(args.newTakeProfit < args.markPrice, '空单止盈价必须低于当前标记价')
+    }
+  }
+}

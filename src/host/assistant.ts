@@ -1,0 +1,616 @@
+import pkg from '../../package.json' with { type: 'json' }
+import { defaults, tradeSymbol, watchDefaults, market, symbol, msg, type Dict } from '../shared/model'
+import { contractLimits, accountRows, snapshot, check } from './rules'
+import { Feeds } from '../market/feeds'
+import { analysis } from '../market/analysis'
+import { Store, csv } from './store'
+import { Alerts } from './alerts'
+import { BinanceMcp } from './mcp'
+import { NewsFeed } from './news'
+import { LocalVault } from './vault'
+import { notify } from './native'
+import { Trades } from './trade'
+import { SmartCloseEngine } from './smart'
+import { venueFor, venues } from '../shared/orders'
+import { ResultPages, resultLimit } from './results'
+import { Research, researchTools } from './research'
+import { FillRecorder } from './fillRecorder'
+import { normalizeFill, type Fill } from '../research/ledger'
+import { RiskGuard } from './riskGuard'
+import { LiveUmGateway, type UmExecutionPort } from './autoGateway'
+import { PaperUmGateway } from './paperUm'
+import { WorkspaceMirror } from './workspaceMirror'
+import { TradePlanManager } from './tradePlan'
+import { HookEngine } from './hooks'
+
+const recentLimit = 30
+const labels: Dict = {
+  open: '挂单',
+  history: '订单',
+  algoOpen: '条件单',
+  fills: '成交',
+  fees: '资金费',
+  balances: '余额',
+  positions: '持仓',
+}
+
+export class Assistant {
+  store = new Store()
+  pages = new ResultPages(this.store)
+  feed = new Feeds(this.store)
+  vault = new LocalVault(this.store)
+  api = new BinanceMcp(this.vault)
+  news = new NewsFeed(this.vault)
+  alerts = new Alerts(this.store, this.feed, notify)
+  trades = new Trades(this.api, this.store)
+  smart = new SmartCloseEngine(this.api, this.store)
+  research = new Research(this.store, () =>
+    this.api.ready ? this.store.ledgerAccount(this.api.account) : '',
+  )
+  recorder = new FillRecorder(this.api, this.research, this.store, () => this.stopped)
+  risk = new RiskGuard(this.store)
+  mirror = new WorkspaceMirror(this.store, () => this.risk.config.workspacePath)
+  paperUm = new PaperUmGateway(this.store, this.feed)
+  liveUm = new LiveUmGateway(this.api, this.store, this.feed, this.risk)
+  readonly resolveUmPort = (env?: 'paper' | 'live'): UmExecutionPort => {
+    const target = env ?? (this.risk.config.mode === 'live' ? 'live' : 'paper')
+    return target === 'live' ? this.liveUm : this.paperUm
+  }
+  plans = new TradePlanManager(this.store, this.risk, this.mirror, this.resolveUmPort)
+  hooks = new HookEngine(
+    this.store,
+    this.feed,
+    this.risk,
+    this.plans,
+    this.mirror,
+    this.resolveUmPort,
+    notify,
+  )
+  private lastFallbackReconcile = 0
+  private lastRoutineReconcile = 0
+  private interval = setInterval(() => {
+    try {
+      this.alerts.tick()
+    } catch {}
+    void this.paperUm.tick().catch(() => {})
+    void this.plans.tick().catch(() => {})
+    void this.hooks.tick().catch(() => {})
+    const now = Date.now()
+    if (this.risk.config.mode === 'live' && this.api.ready && !this.recorder.state.stream) {
+      // P1-9: 10s fallback polling when private stream is disconnected (both plans AND standalone order hooks)
+      if (now - this.lastFallbackReconcile >= 10_000) {
+        this.lastFallbackReconcile = now
+        this.lastRoutineReconcile = now
+        void this.plans.reconcileActiveEnv().catch(() => {})
+        void this.hooks.pollActiveOrderHooks().catch(() => {})
+      }
+    } else if (
+      this.risk.config.mode !== 'manual' &&
+      (this.risk.config.mode === 'paper' || this.api.ready) &&
+      now - this.lastRoutineReconcile >= 30_000
+    ) {
+      // P0-9: Continuous 30s health-check reconciliation even while private stream is connected
+      this.lastRoutineReconcile = now
+      void this.plans.reconcileActiveEnv().catch(() => {})
+    }
+  }, 2500)
+  private stopped = false
+
+  constructor() {
+    const savedOauth = this.store.get<Dict | null>('oauthConfig', null)
+    if (savedOauth) {
+      try {
+        this.api.configureOauth(savedOauth)
+      } catch {}
+    }
+    this.paperUm.onOrderEvent = (ev) => {
+      void this.plans.handleOrderEvent(ev).catch(() => {})
+      try {
+        this.hooks.handleOrderEvent(ev)
+      } catch {}
+    }
+    this.paperUm.onReset = () => {
+      this.plans.abortPaperPlansOnReset()
+      this.hooks.expirePaperOrderHooksOnReset()
+    }
+    this.recorder.onOrderEvent = (ev) => {
+      this.liveUm.invalidateIncomeCache()
+      void this.plans.handleOrderEvent(ev).catch(() => {})
+      try {
+        this.hooks.handleOrderEvent(ev)
+      } catch {}
+    }
+    this.recorder.onAccountUpdate = () => {
+      this.liveUm.invalidateIncomeCache()
+      if (this.risk.config.mode === 'live') {
+        void this.plans.reconcileActiveEnv().catch(() => {})
+      }
+    }
+    this.plans.onWakeNotice = (notice) => this.hooks.enqueuePlanNotice(notice)
+    this.plans.onAlert = (text) => notify(text)
+
+    this.api.onAccountUID = (account, uid) => {
+      if (this.store.uid(account)) return
+      this.store.bindUID(account, uid)
+      if (this.store.ledgerAccount(account) !== account) {
+        this.research.switchAccount()
+        this.recorder.stop()
+        this.recorder.start()
+      }
+      if (this.risk.config.mode === 'live') {
+        void this.plans.reconcileActiveEnv().catch(() => {})
+      }
+    }
+    this.api.onFailure = (record) => this.store.failure(record)
+    let lastAccount = ''
+    this.api.onReady = () => {
+      if (lastAccount !== this.api.account) {
+        this.research.switchAccount()
+      }
+      const grant = this.api.account
+      if (!this.store.uid(grant)) {
+        void (async () => {
+          for (const [tool, args] of [
+            ['spot.getAccount', { omitZeroBalances: true }],
+            ['wallet.accountInfo', {}],
+            ['futures_usds.accountInformationV3', {}],
+          ] as const) {
+            if (this.stopped || this.api.account !== grant || this.store.uid(grant)) break
+            if (!this.api.catalog.entries.has(tool)) continue
+            await this.api.read(tool, args).catch(() => {})
+          }
+        })().finally(() => {
+          if (!this.stopped && this.api.account === grant) {
+            this.recorder.start()
+            if (this.risk.config.mode === 'live') void this.plans.reconcileActiveEnv().catch(() => {})
+          }
+        })
+      } else {
+        this.recorder.start()
+        if (this.risk.config.mode === 'live') void this.plans.reconcileActiveEnv().catch(() => {})
+      }
+      lastAccount = this.api.account
+      void this.smart.checkInterrupted()
+    }
+    this.trades.startTask = (d) => this.smart.start(d)
+    this.trades.locked = (d) => this.smart.locked(d)
+  }
+
+  async account(v: Dict) {
+    const m = v.market === 'cm' ? 'cm' : market(v.market),
+      s = v.symbol ? tradeSymbol(m, String(v.symbol).trim()) : undefined
+    if (['history', 'fills'].includes(v.kind)) check(s, '查询历史订单或成交必须提供完整交易对 symbol')
+    if (v.kind === 'algoOpen') check(m === 'um', '独立条件单查询仅支持 U 本位')
+    if (v.kind === 'fees') check(m !== 'spot', '资金费仅支持合约')
+    if (!this.api.account) throw Error('请先连接 Agentic 子账户')
+    const account = this.api.account
+    const kinds = v.kind ? [v.kind] : m !== 'spot' ? ['balances', 'positions'] : ['balances']
+    const data: Dict = { errors: {}, account, ts: Date.now() }
+    await Promise.all(
+      kinds.map(async (kind) => {
+        if (!Object.hasOwn(labels, kind)) throw Error('不支持的查询')
+        try {
+          let rows = await accountRows(this.api, m, kind, s)
+          if (this.stopped || this.api.account !== account) throw Error('授权已切换')
+          if (s && kind !== 'balances') rows = rows.filter((r) => r.symbol === s)
+          if (kind === 'balances')
+            rows = rows.filter((r) => Number(r.free ?? r.balance ?? r.walletBalance) || Number(r.locked))
+          if (kind === 'positions') rows = rows.filter((r) => Number(r.positionAmt ?? r.quantity))
+          if (['history', 'fills', 'fees'].includes(kind))
+            this.store.saveHistory(labels[kind], m, rows, account)
+          if (m === 'um' && kind === 'fills')
+            this.recorder.accept(rows.map(normalizeFill).filter((x): x is Fill => !!x))
+          data[kind] = rows
+        } catch (e) {
+          data.errors[kind] = msg(e)
+        }
+      }),
+    )
+    return data
+  }
+
+  async dispatchTradePlan(v: Dict, meta: { sessionId?: string; modelId?: string } = {}): Promise<any> {
+    const action = String(v.action || 'status').trim()
+    const cfg = this.risk.config
+    switch (action) {
+      case 'status': {
+        if (cfg.mode === 'manual') {
+          return {
+            authMode: 'manual',
+            autonomousEnabled: false,
+            riskConfig: cfg,
+            message: '当前处于「手动确认」模式，AI 自主交易已关闭。可在侧栏「设置」中切换至模拟盘 (Paper) 或实盘 (Live)。',
+          }
+        }
+        const port = this.resolveUmPort()
+        const snap = await port.getAccountSnapshot(v.symbol ? String(v.symbol) : undefined)
+        const activePlans = this.plans.listPlans({
+          env: port.env,
+          accountKey: port.accountKey(),
+          activeOnly: true,
+        })
+        return {
+          authMode: cfg.mode,
+          autonomousEnabled: !cfg.paused,
+          circuitBroken: this.risk.isCircuitBroken(snap.dailyNetPnlUsdt),
+          riskConfig: cfg,
+          account: snap,
+          activePlans,
+        }
+      }
+      case 'open':
+        return this.plans.openPlan(v, meta)
+      case 'modify_protection':
+        return this.plans.modifyProtection(v)
+      case 'close':
+        return this.plans.closePlan(v)
+      case 'cancel':
+        return this.plans.cancelPlan(v)
+      case 'reconcile':
+        return this.plans.reconcileActiveEnv()
+      case 'list': {
+        const env = cfg.mode === 'live' ? 'live' : 'paper'
+        const accountKey = env === 'live' ? 'live:uid:' + (cfg.boundLiveUid || 'unbound') : 'paper:default'
+        return this.plans.listPlans({
+          env,
+          accountKey,
+          activeOnly: Boolean(v.activeOnly),
+          symbol: v.symbol ? String(v.symbol) : undefined,
+          closedAfter: v.closedAfter != null ? Number(v.closedAfter) : undefined,
+          limit: v.limit ? Number(v.limit) : 50,
+        })
+      }
+      case 'log_decision':
+        return this.plans.logDecision(v, meta)
+      case 'log_experiment':
+        return this.plans.logExperiment(v, meta)
+      case 'list_decisions':
+        return this.plans.listDecisions({
+          afterSeq: v.afterSeq != null ? Number(v.afterSeq) : undefined,
+          symbol: v.symbol ? String(v.symbol) : undefined,
+          limit: v.limit != null ? Number(v.limit) : undefined,
+        })
+      case 'list_experiments':
+        return this.plans.listExperiments({
+          afterSeq: v.afterSeq != null ? Number(v.afterSeq) : undefined,
+          strategyId: v.strategyId ? String(v.strategyId) : undefined,
+          limit: v.limit != null ? Number(v.limit) : undefined,
+        })
+      default:
+        throw Error('未知 trade_plan 动作: ' + action)
+    }
+  }
+
+  async query(
+    op: string,
+    v: Dict = {},
+    meta: { sessionId?: string; modelId?: string } = {},
+  ): Promise<any> {
+    const args = { market: 'um', ...v }
+    if (Object.hasOwn(researchTools, op)) return this.research.dispatch(op, args)
+    switch (op) {
+      case 'market_overview':
+      case 'market_scanner':
+        return this.feed.overview(args)
+      case 'market_chart': {
+        const { bars, ...status } = await this.feed.chart(args)
+        const { values, levels, last, forming } = analysis(bars)
+        return {
+          ...status,
+          symbol: v.symbol,
+          interval: v.interval || '15m',
+          market: args.market,
+          values,
+          levels,
+          last,
+          forming,
+          tail: bars,
+        }
+      }
+      case 'market_orderbook':
+        return this.feed.book(args)
+      case 'market_derivatives':
+        return this.feed.derivatives(args)
+      case 'market_news':
+        return this.news.list(v)
+      case 'account_overview':
+        return this.account({ ...args, kind: undefined })
+      case 'account_orders':
+        return this.account({ ...args, kind: v.kind || 'open' })
+      case 'hook_manage':
+        return this.hooks.manage(v, meta.sessionId)
+      case 'trade_plan':
+        return this.dispatchTradePlan(v, meta)
+      case 'tool_search': {
+        await this.api.ensureAuthorization()
+        if (v.query && this.api.catalog.entries.has(v.query))
+          return { tools: [this.api.catalog.get(v.query)] }
+        const { query, category, cursor } = v
+        return this.api.search({ query, category, cursor })
+      }
+      case 'tool_execute': {
+        if (this.api.account) await this.api.ensureAuthorization()
+        const name = String(v.toolName)
+        const t = this.api.catalog.get(name)
+        check(!t.internal, '未开放此工具')
+        if (t.readOnly && v.confirm !== true && v.sizing == null) {
+          return this.api.read(name, v.arguments ?? {})
+        }
+        const draft = v.sizing
+          ? await this.trades.sized(name, v.arguments ?? {}, v.sizing)
+          : this.trades.draft(name, v.arguments ?? {})
+        return {
+          pendingCard: draft.id,
+          toolName: name,
+          arguments: draft.args,
+          status: '待本人点击，尚未发送至币安',
+        }
+      }
+      case 'alert_manage':
+        return this.store.alert(v)
+      default:
+        throw Error('未知工具')
+    }
+  }
+
+  async panel(op: string, v: Dict) {
+    if (op === 'researchReconcile') {
+      check(this.api.ready, '请连接账户')
+      const range = v.from != null || v.to != null ? { from: v.from, to: v.to } : undefined
+      if (range)
+        check(
+          Number.isSafeInteger(range.from) &&
+            Number.isSafeInteger(range.to) &&
+            range.from >= 0 &&
+            range.from < Math.min(Date.now(), range.to),
+          '请选择有效日期范围',
+        )
+      else check(Number.isSafeInteger(v.days) && v.days > 0, '无效对账天数')
+      void this.recorder.sync(v.days, range)
+      return true
+    }
+    if (Object.hasOwn(researchTools, op) || op.startsWith('research'))
+      return this.research.dispatch(op, { market: 'um', ...v }, true)
+    switch (op) {
+      case 'status': {
+        const qCfg = this.risk.config
+        const activeEnv = qCfg.mode === 'live' ? 'live' : 'paper'
+        const activeAccountKey =
+          activeEnv === 'live' ? 'live:uid:' + (qCfg.boundLiveUid || 'unbound') : 'paper:default'
+        const paperSnap =
+          qCfg.mode === 'paper' ? await this.paperUm.getAccountSnapshot().catch(() => null) : null
+        return {
+          ...this.api.state(),
+          uid: this.store.uid(this.api.account),
+          pageBytes: this.pages.bytes(),
+          version: pkg.version,
+          recording: this.recorder.state,
+          resultLimit: this.store.get('resultLimit', 0),
+          oauthConfig: this.api.oauthSettings(),
+          vault: this.vault.state(),
+          recent: Object.fromEntries(
+            Object.keys(defaults).map((m) => [
+              m,
+              this.store.get<string[]>('recent:' + m, []).slice(0, recentLimit),
+            ]),
+          ),
+          watch: this.store.get('watch', watchDefaults),
+          extra: false,
+          quant: qCfg,
+          quantSummary: {
+            paperAccount: paperSnap,
+            activePlans:
+              qCfg.mode === 'manual'
+                ? []
+                : this.plans.listPlans({ env: activeEnv, accountKey: activeAccountKey, activeOnly: true, limit: 20 }),
+            hooks: this.hooks.listHooks({ env: activeEnv, accountKey: activeAccountKey, limit: 30 }),
+            outbox: this.hooks.listOutbox({ limit: 15 }),
+            sessionTokens: this.hooks.getSessionTokenSummary(),
+          },
+          tasks: this.smart.list(),
+          hasTaskHistory: this.store.hasTaskHistory(this.api.account),
+          smartPrefs: this.store.get('smartPrefs', null),
+          news: this.news.status,
+          errors: this.feed.errors,
+          alerts: this.store.alerts,
+        }
+      }
+      case 'quantConfig': {
+        const cur = this.risk.config
+        if (v.mode !== undefined && v.mode !== cur.mode && (cur.mode === 'live' || cur.mode === 'paper')) {
+          const curAccountKey =
+            cur.mode === 'live'
+              ? 'live:uid:' + (cur.boundLiveUid || this.store.uid(this.api.account) || 'unbound')
+              : 'paper:default'
+          const counts = this.plans.getUnfinishedPlanSummary(cur.mode, curAccountKey)
+          if (counts.total > 0) {
+            // P0-4 (Aligned A1): Strong mode-switch block — never auto-close or auto-cancel user positions/orders!
+            return {
+              blockedByActivePlans: true,
+              env: cur.mode,
+              targetMode: String(v.mode),
+              counts,
+              config: cur,
+            }
+          }
+        }
+        const next = this.risk.updateFromPanel(v, {
+          connected: this.api.ready,
+          uid: this.store.uid(this.api.account),
+        })
+        if (next.mode === 'live') void this.plans.reconcileActiveEnv().catch(() => {})
+        return next
+      }
+      case 'paperReset':
+        return this.paperUm.reset(v.initialUsdt != null ? Number(v.initialUsdt) : undefined)
+      case 'rebuildMirror':
+        return this.mirror.rebuildAll()
+      case 'unlockVault': {
+        check(typeof v.create === 'boolean', '请刷新本地凭据状态')
+        await this.vault.unlock(v.password, v.create)
+        if (await this.vault.get('announcement'))
+          void this.news.connect().catch(() => {
+            this.news.status = '公告流授权不可用'
+          })
+        if (await this.vault.get('oauth')) void this.api.connect().catch(() => {})
+        return true
+      }
+      case 'connect':
+        check(this.vault.state().unlocked, '请在设置中先解锁本地凭据')
+        await this.api.connect()
+        return this.api.state()
+      case 'login':
+      case 'copyLogin':
+        if (Object.keys(v).length) throw Error('登录仅使用插件内置配置，请重新打开币圈助手')
+        check(this.vault.state().unlocked, '请在设置中先解锁本地凭据')
+        return this.api.login(op === 'copyLogin' ? 'copy' : 'open')
+      case 'saveOauthConfig': {
+        const next = this.api.configureOauth({
+          metadataUrl: v.metadataUrl,
+          callbackUrl: v.callbackUrl,
+        })
+        if (next.custom)
+          this.store.set('oauthConfig', {
+            metadataUrl: next.metadataUrl,
+            callbackUrl: next.callbackUrl,
+          })
+        else this.store.set('oauthConfig', null)
+        return next
+      }
+      case 'cancelLogin':
+        this.api.cancelLogin()
+        return true
+      case 'disconnect':
+        check(!this.smart.list().some((t) => t.active), '请先停止智能平仓')
+        this.recorder.stop()
+        this.research.switchAccount()
+        await this.api.disconnect()
+        this.trades.clear()
+        return true
+      case 'saveKey':
+        await this.news.configure(v.key, v.secret)
+        return this.store.set('announcements', true)
+      case 'eraseKey':
+        this.news.stop()
+        await this.vault.erase('announcement')
+        this.store.set('announcements', false)
+        return true
+      case 'live_um':
+        return this.feed.liveQuote(symbol(v.symbol))
+      case 'chart':
+        return this.feed.chart({ ...v, stream: true })
+      case 'limits': {
+        check(['um', 'cm'].includes(v.market), '请选择合约')
+        return contractLimits(this.api, venueFor(v.market), tradeSymbol(v.market, v.symbol))
+      }
+      case 'publicRules':
+        return this.feed.preview(v.market, tradeSymbol(v.market, v.symbol), this.api)
+      case 'pairs':
+        return this.feed.pairs(v.market, this.api)
+      case 'tape':
+        return this.feed.tape(v.market, tradeSymbol(v.market, v.symbol), this.api)
+      case 'choose': {
+        const s = tradeSymbol(v.market, v.symbol),
+          k = 'recent:' + v.market
+        const recent = this.store.get<string[]>(k, []).filter((x) => x !== s)
+        return this.store.set(k, [s, ...recent].slice(0, recentLimit))
+      }
+      case 'watch': {
+        const pair = v.market + ':' + tradeSymbol(v.market, v.symbol)
+        const list = this.store.get<string[]>('watch', watchDefaults)
+        return this.store.set('watch', list.includes(pair) ? list.filter((x) => x !== pair) : [pair, ...list])
+      }
+      case 'resultLimit':
+        return this.store.set('resultLimit', resultLimit(v.value))
+      case 'clearPages':
+        this.pages.clear()
+        return true
+      case 'records':
+        return this.store.recordPage(v, v.allAccounts === true ? '' : this.api.account || '@offline')
+      case 'taskHistory':
+        check(this.api.account, '请先连接原授权')
+        return this.store.recordPage({ kind: '智能平仓', before: v.before }, this.api.account)
+      case 'export':
+        return csv(this.store.records(v, -1, v.allAccounts === true ? '' : this.api.account || '@offline'))
+      case 'catalog':
+        return [...this.api.catalog.entries.values()].map(
+          ({ name, description, readOnly, internal, annotations }) => ({
+            name,
+            description,
+            readOnly,
+            internal,
+            annotations,
+          }),
+        )
+      case 'schema':
+        return { ...this.api.catalog.get(v.name), last: this.api.recent.get(v.name) }
+      case 'readTool': {
+        if (this.api.account) await this.api.ensureAuthorization()
+        return this.api.read(String(v.name), v.args ?? {})
+      }
+      case 'refreshTools':
+        await this.api.refresh()
+        return true
+      case 'answer':
+        return this.api.answer(v)
+      case 'snapshot': {
+        check(Object.hasOwn(venues, v.venue), '请选择市场')
+        return snapshot(this.api, v.venue, v.symbol)
+      }
+      case 'draft': {
+        await this.api.ensureAuthorization()
+        this.api.catalog.get(v.name)
+        check(v.account === this.api.account, '授权已变动')
+        const draft = v.sizing
+          ? await this.trades.sized(v.name, v.args, v.sizing, v.replace)
+          : this.trades.draft(v.name, v.args, v.replace)
+        if (v.recheck === true) draft.recheck = true
+        if (v.config)
+          draft.details = { ...draft.details, leverage: v.config.leverage, marginType: v.config.marginType }
+        return draft
+      }
+      case 'getDraft':
+        return { ...this.trades.get(v.id), extra: false }
+      case 'discard':
+        return this.trades.discard(v.id)
+      case 'adjustMargin':
+      case 'adjustLeverage': {
+        check(['um', 'cm'].includes(v.market), '请选择合约')
+        if (op === 'adjustMargin')
+          return this.trades.adjustMargin(venueFor(v.market), tradeSymbol(v.market, v.symbol), v)
+        return this.trades.adjustLeverage(venueFor(v.market), tradeSymbol(v.market, v.symbol), v)
+      }
+      case 'confirm': {
+        const result = await this.trades.start(v.id, v.nonce, false)
+        if (result.draft.task) this.store.set('smartPrefs', { ...result.draft.smart, marketFinish: false })
+        return result
+      }
+      case 'closeDraft':
+        check(v.account === this.api.account, '授权已变动')
+        return this.trades.closeDraft(v)
+      case 'stopTask':
+        return this.smart.stop(v.id)
+      case 'dismissTask':
+        return this.smart.dismiss(v.id)
+      case 'checkTask':
+        return this.smart.reconcile(v.id)
+      case 'checkOrder':
+        return this.trades.refresh(v.id)
+      default:
+        return this.query(op, v)
+    }
+  }
+
+  async close() {
+    this.stopped = true
+    clearInterval(this.interval)
+    this.hooks.shutdown()
+    this.recorder.stop()
+    this.feed.stop()
+    await Promise.all([this.smart.shutdown(), this.research.close()])
+    this.api.stop()
+    this.news.stop()
+    this.vault.close()
+    this.store.close()
+  }
+}

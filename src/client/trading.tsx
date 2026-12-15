@@ -210,6 +210,257 @@ function OAuthClientSettings({
     </div>
   )
 }
+function QuantAuthSettings({
+  status,
+  run,
+  go,
+}: {
+  status: Dict
+  run: Context['run']
+  go: Context['go']
+}) {
+  const q: Dict = status.quant ?? {
+    mode: 'manual',
+    boundLiveUid: '',
+    paused: false,
+    symbolWhitelist: ['BTCUSDT', 'ETHUSDT'],
+    maxLeverage: 5,
+    maxRiskPerTradeUsdt: 25,
+    maxSymbolExposureUsdt: 500,
+    maxTotalExposureUsdt: 1000,
+    maxDailyLossUsdt: 60,
+    maxDailyWakeups: 0,
+    workspacePath: '',
+  }
+  const paper = status.quantSummary?.paperAccount
+  const [modeBlock, setModeBlock] = useState<{
+    env: 'live' | 'paper'
+    counts: {
+      holdingPlans: number
+      unfilledEntryOrders: number
+      activeStopOrders: number
+      reconcilingOrders: number
+    }
+  } | null>(null)
+  const [whitelist, setWhitelist] = useState((q.symbolWhitelist || []).join(', '))
+  const [maxLev, setMaxLev] = useState(String(q.maxLeverage ?? 5))
+  const [maxRisk, setMaxRisk] = useState(String(q.maxRiskPerTradeUsdt ?? 25))
+  const [maxSymExp, setMaxSymExp] = useState(String(q.maxSymbolExposureUsdt ?? 500))
+  const [maxTotExp, setMaxTotExp] = useState(String(q.maxTotalExposureUsdt ?? 1000))
+  const [maxDailyLoss, setMaxDailyLoss] = useState(String(q.maxDailyLossUsdt ?? 60))
+  const [maxWake, setMaxWake] = useState(String(q.maxDailyWakeups ?? 0))
+  const [wsPath, setWsPath] = useState(String(q.workspacePath ?? ''))
+
+  useEffect(() => {
+    if (!status.quant) return
+    setWhitelist((status.quant.symbolWhitelist || []).join(', '))
+    setMaxLev(String(status.quant.maxLeverage ?? 5))
+    setMaxRisk(String(status.quant.maxRiskPerTradeUsdt ?? 25))
+    setMaxSymExp(String(status.quant.maxSymbolExposureUsdt ?? 500))
+    setMaxTotExp(String(status.quant.maxTotalExposureUsdt ?? 1000))
+    setMaxDailyLoss(String(status.quant.maxDailyLossUsdt ?? 60))
+    setMaxWake(String(status.quant.maxDailyWakeups ?? 0))
+    setWsPath(String(status.quant.workspacePath ?? ''))
+  }, [
+    status.quant?.mode,
+    status.quant?.maxLeverage,
+    status.quant?.maxRiskPerTradeUsdt,
+    status.quant?.maxTotalExposureUsdt,
+    status.quant?.maxDailyLossUsdt,
+    status.quant?.maxDailyWakeups,
+    status.quant?.workspacePath,
+  ])
+
+  const switchMode = (mode: 'manual' | 'paper' | 'live') =>
+    run(async () => {
+      const res = await api('quantConfig', { mode })
+      if (res?.blockedByActivePlans) {
+        setModeBlock({ env: res.env, counts: res.counts })
+        return
+      }
+      setModeBlock(null)
+    })
+
+  return (
+    <div className="card bnStack">
+      <div className="between">
+        <b>交易授权模式</b>
+        <small>
+          {q.mode === 'live'
+            ? `AI 实盘 UM · UID ${q.boundLiveUid || '未绑定'}`
+            : q.mode === 'paper'
+              ? 'AI 模拟盘'
+              : '手动确认'}
+        </small>
+      </div>
+      <div className="row">
+        <button className={q.mode === 'manual' ? 'accent' : 'sub'} onClick={() => switchMode('manual')}>
+          手动确认
+        </button>
+        <button className={q.mode === 'paper' ? 'accent' : 'sub'} onClick={() => switchMode('paper')}>
+          AI 自主 · 模拟盘
+        </button>
+        <button className={q.mode === 'live' ? 'accent' : 'sub'} onClick={() => switchMode('live')}>
+          AI 自主 · 实盘
+        </button>
+      </div>
+      {modeBlock && (
+        <div className="card bnStack" role="alert">
+          <b className="warn">
+            ⚠️ {modeBlock.env === 'live' ? '当前实盘仍在交易' : '当前模拟盘仍在交易'}
+          </b>
+          <small>检测到尚未结束的自主交易计划，暂时无法切换交易模式。</small>
+          <small>
+            - 持仓计划：{modeBlock.counts.holdingPlans} 笔
+            <br />
+            - 未成交入场单：{modeBlock.counts.unfilledEntryOrders} 笔
+            <br />
+            - 生效止损单：{modeBlock.counts.activeStopOrders} 笔
+            <br />
+            - 待核实订单：{modeBlock.counts.reconcilingOrders} 笔
+          </small>
+          <small>请先处理相关持仓及挂单，待全部计划结清后再切换。</small>
+          <small>如仅需停止 AI 开新仓，请使用「紧急暂停」。</small>
+          <div className="row">
+            <button
+              className="accent"
+              onClick={() => {
+                setModeBlock(null)
+                go('提醒', {})
+              }}
+            >
+              查看交易计划
+            </button>
+            <button
+              onClick={() =>
+                run(async () => {
+                  await api('quantConfig', { paused: true })
+                  setModeBlock(null)
+                }, '已紧急暂停 AI 新开仓（已有保护单照常生效）')
+              }
+            >
+              紧急暂停开仓
+            </button>
+            <button className="sub" onClick={() => setModeBlock(null)}>
+              知道了
+            </button>
+          </div>
+        </div>
+      )}
+      <small>
+        原生 tool_execute 写操作始终保留本人点击确认卡片；开启 AI 自主模式后，仅受控正门 trade_plan（U 本位永续，强制止损托管）按下方本地硬风控自动执行。
+      </small>
+      {q.mode !== 'manual' && (
+        <>
+          <div className="between">
+            <button
+              className={q.paused ? 'accent' : ''}
+              onClick={() =>
+                run(
+                  () => api('quantConfig', { paused: !q.paused }),
+                  q.paused ? '已恢复 AI 开仓权限' : '已紧急暂停 AI 新开仓（已有保护单照常生效）',
+                )
+              }
+            >
+              {q.paused ? '已暂停开新仓 · 点击恢复' : '紧急暂停 AI 新开仓'}
+            </button>
+            {q.mode === 'paper' && (
+              <button
+                className="sub"
+                onClick={() => run(() => api('paperReset', { initialUsdt: 10000 }), '模拟账户已重置为 10,000 USDT')}
+              >
+                重置模拟盘
+              </button>
+            )}
+          </div>
+          {q.mode === 'paper' && paper && (
+            <small>
+              模拟净值 {fmt(paper.equityUsdt, 2)} USDT · 可用 {fmt(paper.availableUsdt, 2)} · 今日净盈亏{' '}
+              {fmt(paper.dailyNetPnlUsdt, 2)} USDT
+            </small>
+          )}
+          <details>
+            <summary>硬风控红线与工作区同步（仅此处可改，AI 只读）</summary>
+            <div className="bnStack">
+              <label>
+                允许币种白名单（逗号分隔，留空不限）
+                <input value={whitelist} onChange={(e) => setWhitelist(e.target.value)} placeholder="BTCUSDT, ETHUSDT" />
+              </label>
+              <div className="two">
+                <label>
+                  最大杠杆 (×)
+                  <input inputMode="numeric" value={maxLev} onChange={(e) => setMaxLev(e.target.value)} />
+                </label>
+                <label>
+                  单笔最大止损亏损 (USDT)
+                  <input inputMode="decimal" value={maxRisk} onChange={(e) => setMaxRisk(e.target.value)} />
+                </label>
+              </div>
+              <div className="two">
+                <label>
+                  单币最大敞口 (USDT)
+                  <input inputMode="decimal" value={maxSymExp} onChange={(e) => setMaxSymExp(e.target.value)} />
+                </label>
+                <label>
+                  总名义敞口上限 (USDT)
+                  <input inputMode="decimal" value={maxTotExp} onChange={(e) => setMaxTotExp(e.target.value)} />
+                </label>
+              </div>
+              <div className="two">
+                <label>
+                  单日亏损熔断 (USDT)
+                  <input inputMode="decimal" value={maxDailyLoss} onChange={(e) => setMaxDailyLoss(e.target.value)} />
+                </label>
+                <label>
+                  每日信号唤醒上限（0=不限）
+                  <input inputMode="numeric" value={maxWake} onChange={(e) => setMaxWake(e.target.value)} />
+                </label>
+              </div>
+              <label>
+                量化工作区目录（导出只读 JSONL 记录镜像）
+                <input
+                  value={wsPath}
+                  onChange={(e) => setWsPath(e.target.value)}
+                  placeholder="留空不导出；绑定工作区请填绝对路径"
+                />
+              </label>
+              <div className="row">
+                <button
+                  className="accent"
+                  onClick={() =>
+                    run(
+                      () =>
+                        api('quantConfig', {
+                          symbolWhitelist: whitelist,
+                          maxLeverage: Number(maxLev),
+                          maxRiskPerTradeUsdt: Number(maxRisk),
+                          maxSymbolExposureUsdt: Number(maxSymExp),
+                          maxTotalExposureUsdt: Number(maxTotExp),
+                          maxDailyLossUsdt: Number(maxDailyLoss),
+                          maxDailyWakeups: Number(maxWake),
+                          workspacePath: wsPath,
+                        }),
+                      '硬风控配置已保存',
+                    )
+                  }
+                >
+                  保存风控配置
+                </button>
+                <button
+                  className="sub"
+                  onClick={() => run(() => api('rebuildMirror', {}), '已同步工作区 JSONL 镜像')}
+                >
+                  重建镜像
+                </button>
+              </div>
+            </div>
+          </details>
+        </>
+      )}
+    </div>
+  )
+}
+
 export function Settings({ status, run, go }: Context) {
   const unlocked = status.vault?.unlocked
   const [working, setWorking] = useState(''),
@@ -339,19 +590,9 @@ export function Settings({ status, run, go }: Context) {
           版本 {status.version} · 官方分页发现 · 上次同步{' '}
           {status.lastRefresh ? time(status.lastRefresh, true) : '—'}
         </small>
-        <label className="bnSwitch">
-          <input
-            type="checkbox"
-            checked={status.extra !== false}
-            onChange={(e) => {
-              const value = e.target.checked
-              void run(() => api('extra', { value }))
-            }}
-          />
-          下单二次确认
-        </label>
-        <small>控制聊天和侧栏的下单复核框。关闭后仍需本人点击提交。单笔撤单始终单击执行。</small>
+        <small>原生写操作工具生成确认卡片后，本人单击确认即可直接提交。</small>
       </div>
+      <QuantAuthSettings status={status} run={run} go={go} />
       <h3>数据连接</h3>
       <p>
         现货　{status.errors?.spot || '公开行情 · 按需连接'}

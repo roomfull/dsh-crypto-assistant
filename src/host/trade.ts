@@ -205,13 +205,14 @@ export class Trades {
   get submitting() {
     return this.busy.size > 0
   }
+  private extraReview = true
   get extra() {
-    return this.db.get('extraConfirmation', true)
+    return this.extraReview
   }
   setExtra(v: boolean) {
     check(typeof v === 'boolean', '无效开关')
     this.approvals.clear()
-    this.db.set('extraConfirmation', v)
+    this.extraReview = v
   }
   clear() {
     this.approvals.clear()
@@ -401,7 +402,7 @@ export class Trades {
       const needs =
         !direct &&
         d.kind !== 'cancel' &&
-        (d.recheck || d.kind === 'write' || (d.kind === 'order' && (this.extra || expectReview || !!nonce)))
+        (d.recheck || d.kind === 'write' || (d.kind === 'order' && (expectReview || !!nonce)))
       const digestArgs = { ...d.args }
       if (d.sizing && d.sizing.unit !== 'quantity') {
         delete digestArgs.quantity

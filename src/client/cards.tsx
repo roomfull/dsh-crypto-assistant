@@ -345,9 +345,6 @@ export function OrderCard({
     <div className="card bnStack">
       <Receipt draft={d} />
       {failed && <small className="warn">{failed} · 显示上次订单状态</small>}
-      {pending && kind === 'order' && d.extra === false && (
-        <small>二次确认已关闭，点击提交会发送真实委托。</small>
-      )}
       {pending && (
         <div className="row">
           <button disabled={busy} onClick={() => edit(d)}>

@@ -9,7 +9,7 @@
 [![DSH Plugin](https://img.shields.io/badge/DeepSeek_Harness-Plugin-f59e0b?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness)
 [![Release](https://img.shields.io/github/v/release/roomfull/dsh-crypto-assistant?style=flat-square&color=10b981)](https://github.com/roomfull/dsh-crypto-assistant/releases)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.22-339933?style=flat-square)](https://nodejs.org/)
-[![Agent Tools](https://img.shields.io/badge/Agent_Tools-19_Built--in-3b82f6?style=flat-square)](#ai-对话提示词与工具集)
+[![Agent Tools](https://img.shields.io/badge/Agent_Tools-21_Built--in-3b82f6?style=flat-square)](#ai-对话提示词与工具集)
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](./LICENSE)
 
 [30 秒安装](#30-秒快速安装) · [界面预览](#界面实拍预览) · [核心能力](#为什么用币圈助手) · [策略研究与回测](#策略研究与本机回测引擎) · [AI 对话示例](#ai-对话提示词与工具集) · [安全与 OAuth 说明](#安全边界与-oauth-客户端配置)
@@ -24,8 +24,8 @@
 
 - **免登录即用的专业看盘侧栏**：安装即直连现货与 U 本位 / 币本位公开行情流。支持 1 分钟至 1 周 K 线、MA / EMA / BOLL / MACD / RSI / KDJ / ATR、支撑压力位、实时盘口深度、1 / 5 / 15 分钟短时涨跌与放量异动雷达、永续资金费率、持仓量（OI）、期现基差、多空比以及币安公告 + PANews 快讯聚合。
 - **纯本机 SQLite 驱动的 SMC 与量化回测**：内置独立 Worker 规则引擎，无需消耗大模型 Token 即可在侧栏一键识别 **BOS / CHoCH / FVG / 订单块（OB）/ 流动性扫取**，运行 **SMC · 趋势 · 量价 · 资金** 四维多因子评分排行，并基于币安官方公开历史归档执行含样本内外切分、资金费与滑点计入的策略回测与实盘成交归因复盘。
-- **19 个 AI 对话工具 + 侧栏实时联动**：在聊天中一句话让模型扫全市场放量品种、解读结构信号、按自然语言生成策略 JSON 并跑 90 天回测；每轮回答自动挂载侧栏跳转入口，一键切到对应交易对图表或回测报告。
-- **绝不静默代发的人工确认交易护栏**：仅通过专用 Agentic MCP 子账户交互，无主账户 API 下单通道，无后台全自动策略发单。所有写操作（下单、撤单、调杠杆、改模式、划转等）一律生成**待本人点击的确认卡片**——文字回复“确认”不会触发任何委托；本地凭据采用 `scrypt + AES-256-GCM` 加密落盘。
+- **21 个 AI 对话工具 + 侧栏实时联动**：在聊天中一句话让模型扫全市场放量品种、解读结构信号、按自然语言生成策略 JSON 并跑 90 天回测，或通过声明式 JSON 条件挂零 Token 盯盘哨兵（`hook_manage`）；每轮回答自动挂载侧栏跳转入口，一键切到对应交易对图表或回测报告。
+- **双通道物理隔离交易护栏**：原生 `tool_execute` 写操作（下单、撤单、调杠杆、改模式、划转等）永远只生成**待本人点击的确认卡片**；受控自主交易正门 `trade_plan`（U 本位永续）默认关闭（`手动确认`），仅在本人于侧栏显式开启 `AI 自主 · 模拟盘` 或绑定真实 UID 的 `AI 自主 · 实盘` 时运行，且强制由本地程序托管止损保护与独立硬风控校验；本地凭据采用 `scrypt + AES-256-GCM` 加密落盘。
 
 ---
 
@@ -50,7 +50,7 @@
 固定版本、免编译，且完全跳过安装期脚本执行：
 
 ```sh
-dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.1.0/dsh-crypto-assistant-3.1.0.tgz --ignore-scripts
+dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.2.0/dsh-crypto-assistant-3.2.0.tgz --ignore-scripts
 ```
 
 ### 方式二：直接从 GitHub 仓库一键安装
@@ -101,7 +101,7 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 
 ## AI 对话提示词与工具集
 
-插件共向 DSH 注册 **19 个对话工具** 与 **1 个内置领域技能（`crypto-assistant`）**。你可以直接在 DSH 聊天框里这样问：
+插件共向 DSH 注册 **21 个对话工具** 与 **1 个内置领域技能（`crypto-assistant`）**。你可以直接在 DSH 聊天框里这样问：
 
 - **市场异动扫描**：「列出永续市场 5 分钟成交额放量最大的前 10 个币，并说明样本覆盖率。」
 - **技术面与结构分析**：「分析 BTCUSDT 永续 15 分钟的 SMC 结构，结合 4 小时趋势和当前资金费率、多空比给出客观数据摘要。」
@@ -110,10 +110,11 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 - **只读账户与原生工具查询**：「查询当前 Agentic 子账户的永续持仓，只查看不拟单。」「查找 `spot.orderListOtoco` 的原生参数定义并解释用途。」
 
 <details>
-<summary><b>展开查看全部 19 个内置工具清单与大数据分页机制</b></summary>
+<summary><b>展开查看全部 21 个内置工具清单与大数据分页机制</b></summary>
 
 - **公开行情与资讯（6 个）**：`market_overview`、`market_chart`、`market_derivatives`、`market_scanner`、`market_orderbook`、`market_news`
 - **量化研究与回测（7 个）**：`market_smc`、`market_score`、`strategy_library`、`strategy_backtest`、`strategy_performance`、`market_history`、`research_job`
+- **零 Token 唤醒与受控交易计划（2 个）**：`hook_manage`、`trade_plan`
 - **本地提醒与续页（2 个）**：`alert_manage`、`binance_result_page`
 - **授权账户与官方 MCP 桥接（4 个）**：`account_overview`、`account_orders`、`tool_search`、`tool_execute`
 
@@ -138,7 +139,7 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 
 ### 3. 交易确认与异常回查
 
-- **下单二次确认**（设置页默认开启）：控制聊天卡片、手动新单、快捷全平与智能平仓启动前的插件内复核框；关闭后仍须本人亲手点击提交按钮才会发单，单笔当前委托撤单为核对编号后单击直发。
+- **双通道确认与硬风控边界**：原生 `tool_execute` 所有订单与撤单卡片均须本人亲手单击确认后提交（划转、密钥等敏感账户写操作额外在插件内复核）；`trade_plan` 仅在侧栏显式开启模拟盘或实盘授权模式后运行，强制要求入场必带止损、本地程序自动托管保护单并受单笔风险/总敞口/日亏红线硬约束。
 - **结果未确认不锁死**：当网络超时或上游未返回明确受理/拒绝回执时，操作标记为「结果未确认」，插件**绝不自动盲目重发**，也不会锁死后续其他操作；可随时前往「账户 → 本地记录」点击「回查委托」或「回查设置」只读核实真实状态。
 
 ---
@@ -147,8 +148,8 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 
 ```sh
 npm ci
-npm run check        # 依次执行 TypeScript 类型检查、150 项离线单测、前后台构建与隔离环境冒烟测试
-npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.1.0.tgz
+npm run check        # 依次执行 TypeScript 类型检查、离线单测、前后台构建与隔离环境冒烟测试
+npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.0.tgz
 ```
 
 详细测试覆盖矩阵与 56 项行为核对清单见 [VERIFICATION.md](./VERIFICATION.md)。

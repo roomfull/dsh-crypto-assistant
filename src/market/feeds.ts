@@ -41,6 +41,7 @@ class Socket {
     private url: string,
     private streams: string[],
     private onData: (packet: any) => void,
+    private onOpen?: () => void,
   ) {
     this.start()
   }
@@ -49,6 +50,7 @@ class Socket {
     const ws = (this.ws = new WebSocket(this.url, { handshakeTimeout: 9000, maxPayload: 8 * 1024 * 1024 }))
     ws.on('open', () => {
       if (this.streams.length) ws.send(JSON.stringify({ method: 'SUBSCRIBE', params: this.streams, id: 1 }))
+      this.onOpen?.()
       this.timer = setTimeout(() => ws.terminate(), 23 * 3600_000)
       const connected = Date.now()
       this.idle = setInterval(() => {
@@ -164,6 +166,7 @@ export class Feeds {
   private nextScan = 0
   private scanning = false
   private done = false
+  private pinnedDetails = new Map<string, number>()
   readonly errors = { spot: '', um: '' }
   constructor(
     private store: Store,
@@ -191,11 +194,39 @@ export class Feeds {
     if (this.cache.size > 600) for (const [k, val] of this.cache) if (val.until < now) this.cache.delete(k)
     return promise
   }
+  pinDetail(m: Market, s: string, i = '15m', mark = false): string {
+    const mkt = market(m),
+      sym = symbol(s),
+      iv = period(i),
+      useMark = mkt === 'um' && !!mark
+    const key = [mkt, sym, iv, useMark].join(':')
+    const prev = this.pinnedDetails.get(key) ?? 0
+    if (prev === 0 && this.pinnedDetails.size >= 24) {
+      throw Error('后台常驻 K 线订阅已达上限 (24)，请先清理旧的唤醒 Hook')
+    }
+    this.pinnedDetails.set(key, prev + 1)
+    if (!this.done) {
+      if (!this.timer) this.timer = setInterval(() => this.maintain(), 1000)
+      this.detail(mkt, sym, iv, useMark)
+    }
+    return key
+  }
+  unpinDetail(key: string) {
+    const cur = this.pinnedDetails.get(key) ?? 0
+    if (cur <= 1) this.pinnedDetails.delete(key)
+    else this.pinnedDetails.set(key, cur - 1)
+  }
+  isDetailPinned(key: string): boolean {
+    return (this.pinnedDetails.get(key) ?? 0) > 0
+  }
   private ensureDetailSlot() {
-    if (this.details.size < 15) return
+    let unpinnedCount = 0
+    for (const k of this.details.keys()) if (!this.isDetailPinned(k)) unpinnedCount++
+    if (unpinnedCount < 15) return
     let oldestKey = ''
     let oldestAt = Infinity
     for (const [k, d] of this.details) {
+      if (this.isDetailPinned(k)) continue
       if (d.at < oldestAt) {
         oldestAt = d.at
         oldestKey = k
@@ -327,7 +358,7 @@ export class Feeds {
   private maintain() {
     const now = Date.now()
     for (const [k, d] of this.details)
-      if (now - d.at > 25000) {
+      if (!this.isDetailPinned(k) && now - d.at > 25000) {
         d.socket.close()
         this.details.delete(k)
       }
@@ -456,6 +487,14 @@ export class Feeds {
       this.ensureDetailSlot()
       const name = s.toLowerCase()
       const events = new Map<string, any>()
+      const klinePath =
+        roots[m] +
+        (mark ? '/markPriceKlines' : '/klines') +
+        '?symbol=' +
+        encodeURIComponent(s) +
+        '&interval=' +
+        i +
+        '&limit=500'
       const socket = new Socket(
         this.base(m),
         [
@@ -471,6 +510,10 @@ export class Feeds {
           }
           if (e.p && e.e === 'markPriceUpdate') events.set('mark', e)
           if (e.e === 'aggTrade') events.set('trade', e)
+        },
+        () => {
+          // Evict cached REST klines upon WS open/reconnect so any missed closed bars are backfilled cleanly
+          this.cache.delete(klinePath)
         },
       )
       this.details.set(key, { at: Date.now(), events, socket })

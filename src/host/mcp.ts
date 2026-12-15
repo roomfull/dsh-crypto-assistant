@@ -722,7 +722,9 @@ export class BinanceMcp {
   }
   async read(name: string, args: Dict = {}, timeoutMs?: number) {
     if (!this.ready && this.grant) await this.ensureAuthorization()
-    if (this.catalog.get(name).internal) throw Error('未开放此工具')
+    const entry = this.catalog.get(name)
+    if (entry.internal) throw Error('未开放此工具')
+    if (!entry.readOnly) throw Error('非只读工具禁止直调，请通过确认卡片执行 · ' + name)
     return this.call(name, args, timeoutMs ? { account: this.account, timeoutMs } : undefined, false, true)
   }
   // Private stream lifecycle is not exposed through the native-tool gateway.
@@ -793,6 +795,17 @@ export class BinanceMcp {
         raw = await client.callTool(request, undefined, { timeout })
       } catch (e: any) {
         if (e?.code === -32042 && e?.data?.elicitations?.length) {
+          if (binding?.autonomous) {
+            for (const challenge of e.data.elicitations) {
+              void this.ask({ ...challenge, mode: 'url' }, AbortSignal.timeout(180_000)).catch(() => {})
+            }
+            const err = transportError({
+              ...diagnostic(e, known),
+              reason: '币安要求额外验证 · -32042，已冻结自主新开仓并通知本人确认',
+            })
+            ;(err as any).mcpCode = -32042
+            throw err
+          }
           let accepted = true
           for (const challenge of e.data.elicitations) {
             const res = await this.ask({ ...challenge, mode: 'url' }, AbortSignal.timeout(180_000))
@@ -804,15 +817,25 @@ export class BinanceMcp {
           if (accepted && (readOnlyCall || t.readOnly)) {
             raw = await client.callTool(request, undefined, { timeout })
           } else {
-            throw transportError({
+            const err = transportError({
               ...diagnostic(e, known),
               reason: accepted
                 ? '已完成币安额外验证 · 请再次点击提交以发送操作'
                 : '币安要求额外验证 · -32042，未自动重发',
             })
+            ;(err as any).mcpCode = -32042
+            throw err
           }
         } else {
           const info = diagnostic(e, known)
+          if (e?.code === -32042 || info.businessCode === '-32042') {
+            const err = transportError({
+              ...info,
+              reason: '币安要求额外验证 · -32042，未自动重发',
+            })
+            ;(err as any).mcpCode = -32042
+            throw err
+          }
           if (info.businessCode && rejected(info.businessCode, info.rawError))
             throw new ExchangeError(info.businessCode, info.reason, true, info.rawError)
           throw transportError(info)

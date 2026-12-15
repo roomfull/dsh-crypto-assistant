@@ -662,9 +662,6 @@ export function MobileTicket({
             {!spot && !close && !snap?.hedge && (snap?.held?.LONG || snap?.held?.SHORT) && (
               <small className="warn">单向持仓 · 反向委托可能减仓、平仓或反向开仓。</small>
             )}
-            {canSubmit && !test && !status.extra && (
-              <strong className="neg">二次确认已关，点击直接提交</strong>
-            )}
             {offline ? (
               <button className="accent" onClick={() => ctx.go('设置')}>
                 连接账户后交易

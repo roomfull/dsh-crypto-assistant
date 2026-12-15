@@ -3,6 +3,7 @@ import Ajv, { type ValidateFunction } from 'ajv'
 import { Decimal } from 'decimal.js'
 import type { Dict } from '../shared/model'
 import { errorText, sanitizeMessage } from './credentials'
+import { isVerifiedReadOnlyTool } from './readOnlyCatalog'
 
 export { sanitizeMessage }
 export type Tool = { name: string; description?: string; inputSchema: Dict; annotations?: Dict }
@@ -112,8 +113,7 @@ export function decode(r: Dict, known: readonly (string | undefined)[] = []) {
 
 function inspect(t: Tool): Entry {
   const internal = /\.(?:start|keepalive|close)UserDataStream$/i.test(t.name)
-  const readOnly =
-    !internal && t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint !== true
+  const readOnly = isVerifiedReadOnlyTool(t.name, t.annotations, internal)
   const inputSchema =
     t.inputSchema && typeof t.inputSchema === 'object' && !Array.isArray(t.inputSchema)
       ? t.inputSchema

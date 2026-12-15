@@ -3,7 +3,7 @@ import { type Dict } from '../shared/model'
 import { bookTool, positionTool, truthy, type Venue, venueFor } from '../shared/orders'
 import type { NativeToolCatalog } from './catalog'
 
-export type Binding = { account?: string; submitBy?: number; timeoutMs?: number }
+export type Binding = { account?: string; submitBy?: number; timeoutMs?: number; autonomous?: boolean }
 export class SubmissionExpired extends Error {}
 
 export interface Gateway {

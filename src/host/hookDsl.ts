@@ -1,0 +1,879 @@
+import { EMA, SMA, RSI, ATR, MACD, BollingerBands } from 'trading-signals'
+import { Engine, Structure, preset, score as computeFactorScore, type Frame } from '../research/engine'
+import { builtins, signals as researchSignals, type ScoreModel, type Side, type SmcOptions } from '../research/rules'
+import type { Bar } from '../market/analysis'
+import { check } from './rules'
+import type { Dict } from '../shared/model'
+
+export type CompareOp = 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'between' | 'cross_above' | 'cross_below'
+
+export type MetricRef = {
+  field: string
+  offset?: number
+  mul?: number
+  add?: number
+}
+
+export type Operand = number | string | MetricRef
+
+export type SmcSignalName = 'bos' | 'choch' | 'fvg' | 'ob' | 'sweep' | 'touchFvg' | 'touchOb'
+
+export type HookSequenceStep =
+  | {
+      key?: string
+      smc?: SmcSignalName
+      field?: string
+      op?: CompareOp
+      value?: Operand | [number, number]
+      direction?: 'long' | 'short'
+      opposite?: boolean
+      within?: number
+      withinBars?: number
+    }
+  | {
+      expr: HookExpr
+      within?: number
+      withinBars?: number
+    }
+
+export type HookExpr =
+  | {
+      all?: HookExpr[]
+      any?: HookExpr[]
+      sequence?: HookSequenceStep[]
+      side?: 'long' | 'short' | 'both'
+      model?: string | ScoreModel
+      higher?: string
+      smc?: Partial<SmcOptions>
+    }
+  | { not: HookExpr }
+  | {
+      smc: SmcSignalName
+      direction?: 'long' | 'short'
+      within?: number
+      withinBars?: number
+      opposite?: boolean
+    }
+  | {
+      key?: string
+      left?: Operand
+      field?: string
+      op?: CompareOp
+      right?: Operand | [number, number]
+      value?: Operand | [number, number]
+      within?: number
+      withinBars?: number
+      opposite?: boolean
+      direction?: 'long' | 'short'
+    }
+
+export type HookEvalInput = {
+  symbol: string
+  quote: {
+    lastPrice: number
+    markPrice: number
+    bidPrice?: number
+    askPrice?: number
+    change24h?: number
+    fundingRate?: number
+    oi?: number
+    ratio?: number
+    buyRatio?: number
+  }
+  closedBars: Bar[]
+  higherBars?: Bar[]
+  prevQuotePrice?: number
+  unfilledAgeSec?: number
+  position?: {
+    side: 'LONG' | 'SHORT'
+    qty: number
+    entryPrice: number
+    unrealizedPnl: number
+    initialRiskUsdt?: number
+    mfeUsdt?: number
+    maeUsdt?: number
+  } | null
+}
+
+const ALLOWED_SMC = new Set<string>(['bos', 'choch', 'fvg', 'ob', 'sweep', 'touchFvg', 'touchOb'])
+const BOOLEAN_RULE_KEYS = new Set<string>([
+  ...ALLOWED_SMC,
+  'trend',
+  'higher',
+  'ma',
+  'macd',
+  'isBullish',
+  'isBearish',
+  'hasPosition',
+])
+const DIRECTIONAL_RESEARCH_KEYS = new Set<string>([...ALLOWED_SMC, 'trend', 'higher', 'ma', 'macd', 'score'])
+const ALLOWED_OPS = new Set<string>(['gt', 'gte', 'lt', 'lte', 'eq', 'between', 'cross_above', 'cross_below'])
+
+const ALLOWED_FIELDS = new Set<string>([
+  ...researchSignals,
+  'lastPrice',
+  'markPrice',
+  'bidPrice',
+  'askPrice',
+  'spreadBps',
+  'change24h',
+  'fundingRate',
+  'oi',
+  'open',
+  'high',
+  'low',
+  'close',
+  'volume',
+  'body',
+  'upperWick',
+  'lowerWick',
+  'range',
+  'isBullish',
+  'isBearish',
+  'ema9',
+  'ema20',
+  'ema50',
+  'ema200',
+  'sma20',
+  'ma20',
+  'ma50',
+  'ma200',
+  'rsi14',
+  'atr14',
+  'macd',
+  'macdSignal',
+  'macdHist',
+  'bbUpper',
+  'bbMiddle',
+  'bbLower',
+  'volSma20',
+  'volumeRatio',
+  'highestHigh20',
+  'lowestLow20',
+  'hasPosition',
+  'positionQty',
+  'positionEntry',
+  'positionPnlUsdt',
+  'positionPnlPct',
+  'positionPnlR',
+  'mfeUsdt',
+  'maeUsdt',
+  'mfeR',
+  'maeR',
+  'unfilledAgeSec',
+])
+
+function normalizeFieldAlias(name: string): string {
+  if (name === 'rsi') return 'rsi14'
+  if (name === 'atr') return 'atr14'
+  if (name === 'funding') return 'fundingRate'
+  return name
+}
+
+function readWithin(obj: Dict, fallback: number, max = 200): number {
+  const raw = obj.withinBars !== undefined ? obj.withinBars : obj.within
+  if (raw === undefined) return fallback
+  const n = Number(raw)
+  check(Number.isInteger(n) && n >= 1 && n <= max, `within/withinBars 须为 1..${max} 的整数`)
+  return n
+}
+
+function validateOperand(op: unknown, allowRange = false) {
+  if (allowRange && Array.isArray(op)) {
+    check(
+      op.length === 2 &&
+        typeof op[0] === 'number' &&
+        typeof op[1] === 'number' &&
+        Number.isFinite(op[0]) &&
+        Number.isFinite(op[1]) &&
+        op[0] <= op[1],
+      'between 区间参数须为 [min, max] 且 min <= max',
+    )
+    return
+  }
+  if (typeof op === 'number') {
+    check(Number.isFinite(op), '条件数值必须为有限数字')
+    return
+  }
+  if (typeof op === 'string') {
+    const f = normalizeFieldAlias(op)
+    check(ALLOWED_FIELDS.has(f), `不支持的指标或字段名: ${op}`)
+    return
+  }
+  check(op && typeof op === 'object' && !Array.isArray(op), '操作数须为数值、字段名或 { field, offset?, mul?, add? }')
+  const m = op as MetricRef & { key?: string }
+  const rawName = typeof m.field === 'string' ? m.field : typeof m.key === 'string' ? m.key : ''
+  const f = rawName ? normalizeFieldAlias(rawName) : ''
+  check(f && ALLOWED_FIELDS.has(f), `不支持的指标或字段名: ${String(rawName)}`)
+  if (m.offset !== undefined) {
+    check(Number.isInteger(m.offset) && m.offset >= 0 && m.offset <= 50, 'offset 回看根数须在 0..50 之间')
+  }
+  if (m.mul !== undefined) check(typeof m.mul === 'number' && Number.isFinite(m.mul), 'mul 系数须为有限数字')
+  if (m.add !== undefined) check(typeof m.add === 'number' && Number.isFinite(m.add), 'add 偏移须为有限数字')
+}
+
+function sequenceStepToExpr(step: Dict): { expr: HookExpr; within: number } {
+  const within = readWithin(step, 16, 200)
+  if ('expr' in step && step.expr) {
+    return { expr: step.expr as HookExpr, within }
+  }
+  const hasGroup = Array.isArray(step.all) || Array.isArray(step.any) || 'not' in step
+  if (hasGroup) {
+    const { within: _w, withinBars: _wb, ...rest } = step
+    return { expr: rest as HookExpr, within }
+  }
+  const key = String(step.key || step.smc || step.field || step.left || '')
+  check(key.length > 0, 'sequence 步骤需包含 expr 或 key/smc/field')
+  if (ALLOWED_SMC.has(key) && step.op === undefined) {
+    return {
+      expr: {
+        smc: key as SmcSignalName,
+        ...(step.direction ? { direction: step.direction } : {}),
+        ...(step.opposite !== undefined ? { opposite: Boolean(step.opposite) } : {}),
+        within: 1,
+      },
+      within,
+    }
+  }
+  const { within: _w, withinBars: _wb, ...leaf } = step
+  return {
+    expr: { ...leaf, within: 1 } as HookExpr,
+    within,
+  }
+}
+
+/**
+ * Inspects an expression (including full v1.rule.json Strategy objects) to determine
+ * whether higher-timeframe K-lines are referenced (returns requested interval e.g. '4h', or null).
+ */
+export function exprNeedsHigherBars(expr: unknown): string | null {
+  if (!expr || typeof expr !== 'object') return null
+  const rootHigher = typeof (expr as Dict).higher === 'string' ? String((expr as Dict).higher) : '4h'
+  let needed = false
+  const visit = (node: unknown) => {
+    if (!node || typeof node !== 'object' || needed) return
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item)
+      return
+    }
+    const d = node as Dict
+    const k = String(d.key ?? d.field ?? d.left ?? '')
+    if (k === 'higher' || k === 'score') {
+      needed = true
+      return
+    }
+    if (d.all) visit(d.all)
+    if (d.any) visit(d.any)
+    if (d.not) visit(d.not)
+    if (d.sequence) visit(d.sequence)
+    if (d.expr) visit(d.expr)
+  }
+  visit(expr)
+  return needed ? rootHigher : null
+}
+
+/**
+ * Validates both native HookExpr trees AND research/rules.ts Strategy / Rule objects (isomorphic with v1.rule.json).
+ */
+export function validateHookExpr(expr: unknown, depth = 0, counter = { count: 0 }): HookExpr {
+  check(depth <= 8, '条件表达式嵌套层级不能超过 8 层')
+  check(++counter.count <= 96, '条件表达式节点总数不能超过 96 个')
+  check(expr && typeof expr === 'object' && !Array.isArray(expr), '条件表达式须为 JSON 对象')
+  const e = expr as Dict
+
+  const hasAll = 'all' in e && e.all !== undefined
+  const hasAny = 'any' in e && e.any !== undefined
+  const hasSeq = 'sequence' in e && e.sequence !== undefined
+
+  // Supports combined top-level Strategy / composite clauses (e.g. { all: [...], sequence: [...], side: 'both', model: 'composite' })
+  if (hasAll || hasAny || hasSeq) {
+    let clauses = 0
+    if (hasAll) {
+      check(Array.isArray(e.all) && e.all.length > 0 && e.all.length <= 32, 'all 须为非空条件数组（最多 32 项）')
+      for (const child of e.all) validateHookExpr(child, depth + 1, counter)
+      clauses++
+    }
+    if (hasAny) {
+      check(Array.isArray(e.any) && e.any.length > 0 && e.any.length <= 32, 'any 须为非空条件数组（最多 32 项）')
+      for (const child of e.any) validateHookExpr(child, depth + 1, counter)
+      clauses++
+    }
+    if (hasSeq) {
+      check(
+        Array.isArray(e.sequence) && e.sequence.length > 0 && e.sequence.length <= 16,
+        'sequence 须为 1..16 项的时序条件数组',
+      )
+      for (const rawStep of e.sequence) {
+        check(rawStep && typeof rawStep === 'object' && !Array.isArray(rawStep), 'sequence 步骤须为对象')
+        const parsed = sequenceStepToExpr(rawStep as Dict)
+        validateHookExpr(parsed.expr, depth + 1, counter)
+      }
+      clauses++
+    }
+    check(clauses > 0, '组合条件至少包含 all / any / sequence 之一')
+    if (e.side !== undefined) {
+      check(['long', 'short', 'both'].includes(String(e.side)), 'side 须为 long / short / both')
+    }
+    if (e.model !== undefined) {
+      if (typeof e.model === 'string') {
+        check(Object.hasOwn(builtins, e.model), `未知评分模型: ${e.model}`)
+      } else {
+        check(e.model && typeof e.model === 'object' && e.model.weights, '自定义评分模型须包含 weights')
+      }
+    }
+    return e as HookExpr
+  }
+
+  if ('not' in e) {
+    validateHookExpr(e.not, depth + 1, counter)
+    return e as HookExpr
+  }
+
+  if (typeof e.smc === 'string') {
+    check(ALLOWED_SMC.has(e.smc), `不支持的 SMC 信号: ${e.smc}`)
+    if (e.direction !== undefined) {
+      check(e.direction === 'long' || e.direction === 'short', 'smc direction 须为 long 或 short')
+    }
+    readWithin(e, 3, 200)
+    return e as HookExpr
+  }
+
+  const rawLeft = e.left ?? e.field ?? e.key
+  check(rawLeft !== undefined, '条件节点缺少 field / key / left')
+  readWithin(e, 1, 200)
+
+  // Isomorphic support for operator-less boolean rules in research/rules.ts (e.g. { "key": "higher" }, { "key": "bos", "within": 20 })
+  if (e.op === undefined || e.op === null || e.op === '') {
+    check(
+      typeof rawLeft === 'string' && BOOLEAN_RULE_KEYS.has(rawLeft),
+      `布尔信号条件缺少比较操作符 op（仅结构/趋势布尔信号可省略 op，当前字段: ${String(rawLeft)}）`,
+    )
+    return e as HookExpr
+  }
+
+  const op = String(e.op)
+  check(ALLOWED_OPS.has(op), `不支持的比较操作符: ${op}`)
+  const right = e.right ?? e.value
+  check(right !== undefined, '比较条件必须包含 right 或 value')
+  validateOperand(rawLeft, false)
+  validateOperand(right, op === 'between')
+  if (op === 'between') check(Array.isArray(right), 'between 的右侧值须为 [min, max] 数组')
+  return e as HookExpr
+}
+
+type ComputedSeries = {
+  seriesByField: Map<string, (number | null)[]>
+  scalars: Map<string, number | null>
+  smc?: Structure
+  researchFrames?: Frame[]
+  scoreModel: ScoreModel
+}
+
+function resolveScoreModel(exprModel: unknown): ScoreModel {
+  if (typeof exprModel === 'string' && Object.hasOwn(builtins, exprModel)) {
+    return preset(exprModel, false)
+  }
+  if (exprModel && typeof exprModel === 'object' && (exprModel as ScoreModel).weights) {
+    return exprModel as ScoreModel
+  }
+  return preset('composite', false)
+}
+
+function computeLiveFallbackScore(model: ScoreModel, frame: Frame, smc: Structure, side: Side): number | null {
+  const exact = frame.scores[side]
+  if (exact != null && Number.isFinite(exact)) return exact
+  const detailed = computeFactorScore(model, frame.values, smc, side, true)
+  if (detailed.vetoed) return 0
+  if (detailed.score != null && Number.isFinite(detailed.score)) return detailed.score
+  if (detailed.coverage > 0 && Array.isArray(detailed.parts)) {
+    let earned = 0
+    for (const p of detailed.parts) {
+      if (typeof p.points === 'number' && Number.isFinite(p.points)) earned += p.points
+    }
+    return Math.round((earned / detailed.coverage) * 10000) / 100
+  }
+  return null
+}
+
+function buildSeries(input: HookEvalInput, scoreModel: ScoreModel, smcOpts?: Partial<SmcOptions>): ComputedSeries {
+  const bars = input.closedBars
+  const n = bars.length
+  const seriesByField = new Map<string, (number | null)[]>()
+  const pushSeries = (name: string, arr: (number | null)[]) => seriesByField.set(name, arr)
+
+  pushSeries('open', bars.map((b) => b.open))
+  pushSeries('high', bars.map((b) => b.high))
+  pushSeries('low', bars.map((b) => b.low))
+  pushSeries('close', bars.map((b) => b.close))
+  pushSeries('volume', bars.map((b) => b.volume ?? 0))
+  pushSeries('body', bars.map((b) => Math.abs(b.close - b.open)))
+  pushSeries('upperWick', bars.map((b) => b.high - Math.max(b.open, b.close)))
+  pushSeries('lowerWick', bars.map((b) => Math.min(b.open, b.close) - b.low))
+  pushSeries('range', bars.map((b) => b.high - b.low))
+  pushSeries('isBullish', bars.map((b) => (b.close >= b.open ? 1 : 0)))
+  pushSeries('isBearish', bars.map((b) => (b.close < b.open ? 1 : 0)))
+
+  let researchFrames: Frame[] | undefined
+  let smc: Structure | undefined
+
+  if (n > 0) {
+    const closes = bars.map((b) => b.close)
+    const vols = bars.map((b) => b.volume ?? 0)
+    for (const p of [9, 20, 50, 200] as const) {
+      const ind = new EMA(p)
+      pushSeries(
+        `ema${p}`,
+        closes.map((c) => {
+          const v = ind.update(c, false)
+          return v != null ? Number(v) : null
+        }),
+      )
+    }
+    for (const p of [20, 50, 200] as const) {
+      const ind = new SMA(p)
+      const arr = closes.map((c) => {
+        const v = ind.update(c, false)
+        return v != null ? Number(v) : null
+      })
+      pushSeries(`ma${p}`, arr)
+      if (p === 20) pushSeries('sma20', arr)
+    }
+    const rsi = new RSI(14)
+    pushSeries(
+      'rsi14',
+      closes.map((c) => {
+        const v = rsi.update(c, false)
+        return v != null ? Number(v) : null
+      }),
+    )
+    const atr = new ATR(14)
+    pushSeries(
+      'atr14',
+      bars.map((b) => {
+        const v = atr.update({ high: b.high, low: b.low, close: b.close }, false)
+        return v != null ? Number(v) : null
+      }),
+    )
+    const macd = new MACD(new EMA(12), new EMA(26), new EMA(9))
+    const mLine: (number | null)[] = []
+    const mSig: (number | null)[] = []
+    const mHist: (number | null)[] = []
+    for (const c of closes) {
+      const r = macd.update(c, false)
+      mLine.push(r ? Number(r.macd) : null)
+      mSig.push(r ? Number(r.signal) : null)
+      mHist.push(r ? Number(r.histogram) : null)
+    }
+    pushSeries('macd', mLine)
+    pushSeries('macdSignal', mSig)
+    pushSeries('macdHist', mHist)
+
+    const bb = new BollingerBands(20, 2)
+    const bbU: (number | null)[] = []
+    const bbM: (number | null)[] = []
+    const bbL: (number | null)[] = []
+    for (const c of closes) {
+      const r = bb.update(c, false)
+      bbU.push(r ? Number(r.upper) : null)
+      bbM.push(r ? Number(r.middle) : null)
+      bbL.push(r ? Number(r.lower) : null)
+    }
+    pushSeries('bbUpper', bbU)
+    pushSeries('bbMiddle', bbM)
+    pushSeries('bbLower', bbL)
+
+    const vSma = new SMA(20)
+    const vSmaArr: (number | null)[] = []
+    const vRatioArr: (number | null)[] = []
+    for (const v of vols) {
+      const avg = vSma.update(v, false)
+      const numAvg = avg != null ? Number(avg) : null
+      vSmaArr.push(numAvg)
+      vRatioArr.push(numAvg && numAvg > 0 ? v / numAvg : null)
+    }
+    pushSeries('volSma20', vSmaArr)
+    pushSeries('volumeRatio', vRatioArr)
+
+    const hh20: (number | null)[] = []
+    const ll20: (number | null)[] = []
+    for (let i = 0; i < n; i++) {
+      if (i < 19) {
+        hh20.push(null)
+        ll20.push(null)
+      } else {
+        let h = -Infinity
+        let l = Infinity
+        for (let j = i - 19; j <= i; j++) {
+          if (bars[j].high > h) h = bars[j].high
+          if (bars[j].low < l) l = bars[j].low
+        }
+        hh20.push(h)
+        ll20.push(l)
+      }
+    }
+    pushSeries('highestHigh20', hh20)
+    pushSeries('lowestLow20', ll20)
+
+    // Build isomorphic research Engine frames for trend, higher, ma, score, and SMC structure!
+    const lastBarEnd = bars[n - 1].end
+    const fundingSeries =
+      input.quote.fundingRate != null && Number.isFinite(input.quote.fundingRate)
+        ? [{ ts: Math.max(0, lastBarEnd - 60_000), rate: input.quote.fundingRate }]
+        : []
+    const eng = new Engine(
+      {
+        bars,
+        higher: input.higherBars ?? [],
+        metrics: [],
+        funding: fundingSeries,
+      },
+      scoreModel,
+      smcOpts,
+    )
+    researchFrames = []
+    for (const b of bars) {
+      const f = eng.step(b)
+      f.scores = {
+        long: computeLiveFallbackScore(scoreModel, f, eng.s, 'long'),
+        short: computeLiveFallbackScore(scoreModel, f, eng.s, 'short'),
+      }
+      researchFrames.push(f)
+    }
+    smc = eng.s
+    pushSeries('trend', researchFrames.map((f) => (typeof f.values.trend === 'number' ? f.values.trend : null)))
+    pushSeries('higher', researchFrames.map((f) => (typeof f.values.higher === 'number' ? f.values.higher : null)))
+    pushSeries('ma', researchFrames.map((f) => (typeof f.values.ma === 'number' ? f.values.ma : null)))
+    pushSeries('change', researchFrames.map((f) => (typeof f.values.change === 'number' ? f.values.change : (input.quote.change24h ?? null))))
+    pushSeries('buyRatio', researchFrames.map((f) => (typeof f.values.buyRatio === 'number' ? f.values.buyRatio : (input.quote.buyRatio ?? null))))
+  }
+
+  const q = input.quote
+  const bid = q.bidPrice ?? q.markPrice
+  const ask = q.askPrice ?? q.markPrice
+  const mid = (bid + ask) / 2
+  const spreadBps = mid > 0 ? ((ask - bid) / mid) * 10_000 : 0
+  const pos = input.position
+  const initRisk = pos?.initialRiskUsdt && pos.initialRiskUsdt > 0 ? pos.initialRiskUsdt : 0
+  const mfeUsdt = pos?.mfeUsdt ?? 0
+  const maeUsdt = pos?.maeUsdt ?? 0
+
+  const scalars = new Map<string, number | null>([
+    ['lastPrice', q.lastPrice > 0 ? q.lastPrice : q.markPrice],
+    ['markPrice', q.markPrice > 0 ? q.markPrice : q.lastPrice],
+    ['bidPrice', bid > 0 ? bid : null],
+    ['askPrice', ask > 0 ? ask : null],
+    ['spreadBps', Number.isFinite(spreadBps) ? spreadBps : null],
+    ['change24h', q.change24h ?? null],
+    ['fundingRate', q.fundingRate ?? null],
+    ['oi', q.oi != null && Number.isFinite(q.oi) ? q.oi : null],
+    ['ratio', q.ratio != null && Number.isFinite(q.ratio) ? q.ratio : null],
+    ['hasPosition', pos && pos.qty > 0 ? 1 : 0],
+    ['positionQty', pos ? pos.qty : 0],
+    ['positionEntry', pos ? pos.entryPrice : 0],
+    ['positionPnlUsdt', pos ? pos.unrealizedPnl : 0],
+    [
+      'positionPnlPct',
+      pos && pos.entryPrice > 0 && pos.qty > 0
+        ? (pos.unrealizedPnl / (pos.entryPrice * pos.qty)) * 100
+        : 0,
+    ],
+    ['positionPnlR', pos && initRisk > 0 ? pos.unrealizedPnl / initRisk : 0],
+    ['mfeUsdt', mfeUsdt],
+    ['maeUsdt', maeUsdt],
+    ['mfeR', initRisk > 0 ? mfeUsdt / initRisk : 0],
+    ['maeR', initRisk > 0 ? maeUsdt / initRisk : 0],
+    ['unfilledAgeSec', input.unfilledAgeSec != null && Number.isFinite(input.unfilledAgeSec) ? input.unfilledAgeSec : 0],
+  ])
+
+  return { seriesByField, scalars, smc, researchFrames, scoreModel }
+}
+
+function resolveValue(
+  op: Operand,
+  ctx: ComputedSeries,
+  input: HookEvalInput,
+  barBackFromTail = 0,
+  extraBackOffset = 0,
+  evalSide?: Side,
+): number | null {
+  if (typeof op === 'number') return op
+  const rawObj = typeof op === 'string' ? { field: op } : (op as MetricRef & { key?: string })
+  const rawField = rawObj.field || rawObj.key || ''
+  const normField = normalizeFieldAlias(rawField)
+  const totalOffset = barBackFromTail + (rawObj.offset ?? 0) + extraBackOffset
+
+  let raw: number | null = null
+  if (normField === 'score' && ctx.researchFrames?.length) {
+    const idx = ctx.researchFrames.length - 1 - totalOffset
+    const f = idx >= 0 && idx < ctx.researchFrames.length ? ctx.researchFrames[idx] : null
+    if (f) {
+      if (evalSide) {
+        raw = f.scores[evalSide]
+      } else {
+        const l = f.scores.long
+        const s = f.scores.short
+        raw = l != null && s != null ? Math.max(l, s) : (l ?? s ?? null)
+      }
+    }
+  } else if (ctx.seriesByField.has(normField)) {
+    const arr = ctx.seriesByField.get(normField)!
+    const idx = arr.length - 1 - totalOffset
+    raw = idx >= 0 && idx < arr.length ? arr[idx] : null
+  } else if (ctx.scalars.has(normField)) {
+    if (totalOffset === 1 && (normField === 'lastPrice' || normField === 'markPrice') && input.prevQuotePrice != null) {
+      raw = input.prevQuotePrice
+    } else if (totalOffset === 0 || normField === 'oi' || normField === 'fundingRate') {
+      raw = ctx.scalars.get(normField) ?? null
+    }
+  }
+  if (raw == null || !Number.isFinite(raw)) return null
+  const mul = rawObj.mul ?? 1
+  const add = rawObj.add ?? 0
+  return raw * mul + add
+}
+
+function treeUsesDirectionalSignals(expr: unknown): boolean {
+  if (!expr || typeof expr !== 'object') return false
+  if (Array.isArray(expr)) return expr.some(treeUsesDirectionalSignals)
+  const d = expr as Dict
+  if (d.side === 'long' || d.side === 'short' || d.side === 'both') return true
+  const k = String(d.key ?? d.smc ?? d.field ?? d.left ?? '')
+  if (DIRECTIONAL_RESEARCH_KEYS.has(k) && d.direction === undefined && (k === 'score' || d.op === undefined)) return true
+  return Boolean(
+    treeUsesDirectionalSignals(d.all) ||
+      treeUsesDirectionalSignals(d.any) ||
+      treeUsesDirectionalSignals(d.not) ||
+      treeUsesDirectionalSignals(d.sequence) ||
+      treeUsesDirectionalSignals(d.expr),
+  )
+}
+
+export function evaluateHookExpr(
+  expr: HookExpr,
+  input: HookEvalInput,
+): { hit: boolean; details: string[] } {
+  const validated = validateHookExpr(expr)
+  const rootDict = validated as Dict
+  const smcOpts =
+    rootDict.smc && typeof rootDict.smc === 'object' ? (rootDict.smc as Partial<SmcOptions>) : undefined
+  const scoreModel = resolveScoreModel(rootDict.model)
+  const ctx = buildSeries(input, scoreModel, smcOpts)
+  const details: string[] = []
+
+  const ensureSmc = (): Structure => {
+    if (!ctx.smc) {
+      const s = new Structure(smcOpts)
+      for (const b of input.closedBars) s.step(b)
+      ctx.smc = s
+    }
+    return ctx.smc
+  }
+
+  const evalSingleLeafAt = (e: Dict, barBackFromTail: number, evalSide: Side | undefined, recordTrace: boolean): boolean => {
+    const rawKey = String(e.key ?? e.field ?? e.left ?? '')
+    const effectiveSide: Side | undefined =
+      e.direction === 'long' || e.direction === 'short'
+        ? e.direction
+        : evalSide
+          ? e.opposite
+            ? evalSide === 'long'
+              ? 'short'
+              : 'long'
+            : evalSide
+          : undefined
+    const dirNum = effectiveSide === 'short' ? -1 : effectiveSide === 'long' ? 1 : 0
+
+    // Operator-less boolean rule (isomorphic with research/engine.ts hit())
+    if (e.op === undefined || e.op === null || e.op === '') {
+      if (ALLOWED_SMC.has(rawKey)) {
+        const n = input.closedBars.length
+        const targetIdx = n - 1 - barBackFromTail
+        if (targetIdx < 0) return false
+        const smc = ensureSmc()
+        const matched = smc.events.some(
+          (ev) => ev.kind === rawKey && ev.index === targetIdx && (dirNum === 0 || ev.direction === dirNum),
+        )
+        if (recordTrace) details.push(`smc(${rawKey}, dir=${effectiveSide || 'any'}) -> ${matched}`)
+        return matched
+      }
+      if (['trend', 'higher', 'ma', 'macd'].includes(rawKey)) {
+        const f = ctx.researchFrames?.[ctx.researchFrames.length - 1 - barBackFromTail]
+        const rawSign =
+          rawKey === 'macd'
+            ? typeof f?.values?.macd === 'number'
+              ? f.values.macd
+              : null
+            : typeof f?.values?.[rawKey] === 'number'
+              ? (f.values[rawKey] as number)
+              : null
+        if (rawSign == null || !Number.isFinite(rawSign)) {
+          if (recordTrace) details.push(`${rawKey}=null -> false`)
+          return false
+        }
+        const ok = dirNum !== 0 ? rawSign === dirNum : rawSign !== 0
+        if (recordTrace) details.push(`${rawKey}(${rawSign}) dir=${effectiveSide || 'nonZero'} -> ${ok}`)
+        return ok
+      }
+      const val = resolveValue(rawKey, ctx, input, barBackFromTail, 0, effectiveSide)
+      const ok = val != null && val > 0
+      if (recordTrace) details.push(`${rawKey}=${val} -> ${ok}`)
+      return ok
+    }
+
+    const leftOp = (e.left ?? e.field ?? e.key) as Operand
+    const rightOp = (e.right ?? e.value)!
+    const leftVal = resolveValue(leftOp, ctx, input, barBackFromTail, 0, effectiveSide)
+    if (leftVal == null) {
+      if (recordTrace) details.push(`${JSON.stringify(leftOp)}=null -> false`)
+      return false
+    }
+
+    if (e.op === 'between') {
+      const [lo, hi] = rightOp as [number, number]
+      const ok = leftVal >= lo && leftVal <= hi
+      if (recordTrace) details.push(`${leftVal.toFixed(4)} between [${lo}, ${hi}] -> ${ok}`)
+      return ok
+    }
+
+    const rightVal = resolveValue(rightOp as Operand, ctx, input, barBackFromTail, 0, effectiveSide)
+    if (rightVal == null) {
+      if (recordTrace) details.push(`right(${JSON.stringify(rightOp)})=null -> false`)
+      return false
+    }
+
+    if (e.op === 'cross_above' || e.op === 'cross_below') {
+      const prevLeft = resolveValue(leftOp, ctx, input, barBackFromTail, 1, effectiveSide)
+      const prevRight = resolveValue(rightOp as Operand, ctx, input, barBackFromTail, 1, effectiveSide)
+      if (prevLeft == null || prevRight == null) {
+        if (recordTrace) details.push(`${e.op}: 缺少前一采样基准 -> false`)
+        return false
+      }
+      const ok =
+        e.op === 'cross_above'
+          ? prevLeft < prevRight && leftVal >= rightVal
+          : prevLeft > prevRight && leftVal <= rightVal
+      if (recordTrace) details.push(`(${prevLeft.toFixed(4)} -> ${leftVal.toFixed(4)}) ${e.op} ${rightVal.toFixed(4)} -> ${ok}`)
+      return ok
+    }
+
+    const ok =
+      e.op === 'gt'
+        ? leftVal > rightVal
+        : e.op === 'gte'
+          ? leftVal >= rightVal
+          : e.op === 'lt'
+            ? leftVal < rightVal
+            : e.op === 'lte'
+              ? leftVal <= rightVal
+              : Math.abs(leftVal - rightVal) <= 1e-9
+    if (recordTrace) details.push(`${leftVal.toFixed(4)} ${e.op} ${rightVal.toFixed(4)} -> ${ok}`)
+    return ok
+  }
+
+  const evalNodeAt = (node: HookExpr, barBackFromTail = 0, evalSide: Side | undefined = undefined, recordTrace = true): boolean => {
+    const nd = node as Dict
+    const hasAll = Array.isArray(nd.all)
+    const hasAny = Array.isArray(nd.any)
+    const hasSeq = Array.isArray(nd.sequence)
+
+    if (hasAll || hasAny || hasSeq) {
+      if (hasAll && !(nd.all as HookExpr[]).every((c) => evalNodeAt(c, barBackFromTail, evalSide, recordTrace))) {
+        return false
+      }
+      if (hasAny && !(nd.any as HookExpr[]).some((c) => evalNodeAt(c, barBackFromTail, evalSide, recordTrace))) {
+        return false
+      }
+      if (hasSeq) {
+        const n = input.closedBars.length
+        if (n === 0) {
+          if (recordTrace) details.push('sequence: 无收盘K线 -> false')
+          return false
+        }
+        let at = n - 1 - barBackFromTail
+        const steps = (nd.sequence as Dict[]).map((s) => sequenceStepToExpr(s))
+        for (let j = steps.length - 1; j >= 0; j--) {
+          const { expr: stepExpr, within } = steps[j]
+          const minBarIdx = Math.max(0, at - within + 1)
+          let matchedIdx = -1
+          for (let cursor = at; cursor >= minBarIdx; cursor--) {
+            const backOffset = n - 1 - cursor
+            if (evalNodeAt(stepExpr, backOffset, evalSide, false)) {
+              matchedIdx = cursor
+              break
+            }
+          }
+          if (matchedIdx < 0) {
+            if (recordTrace) details.push(`sequence[step=${j + 1}/${steps.length}] 未在 ${within} 根内命中 -> false`)
+            return false
+          }
+          at = matchedIdx - 1
+        }
+        if (recordTrace) details.push(`sequence(${steps.length} steps) 严格时序命中 -> true`)
+      }
+      return true
+    }
+
+    if ('not' in nd && nd.not) return !evalNodeAt(nd.not as HookExpr, barBackFromTail, evalSide, recordTrace)
+
+    if (typeof nd.smc === 'string') {
+      const n = input.closedBars.length
+      if (n === 0) {
+        if (recordTrace) details.push(`smc(${nd.smc}): 无收盘K线 -> false`)
+        return false
+      }
+      const targetIdx = n - 1 - barBackFromTail
+      if (targetIdx < 0) return false
+      const smc = ensureSmc()
+      const within = readWithin(nd, 3, 200)
+      const minIdx = Math.max(0, targetIdx - within + 1)
+      const effSide: Side | undefined =
+        nd.direction === 'long' || nd.direction === 'short'
+          ? nd.direction
+          : evalSide
+            ? nd.opposite
+              ? evalSide === 'long'
+                ? 'short'
+                : 'long'
+              : evalSide
+            : undefined
+      const dirNum = effSide === 'short' ? -1 : effSide === 'long' ? 1 : 0
+      const matched = smc.events.some(
+        (ev) =>
+          ev.kind === nd.smc &&
+          ev.index >= minIdx &&
+          ev.index <= targetIdx &&
+          (dirNum === 0 || ev.direction === dirNum),
+      )
+      if (recordTrace) details.push(`smc(${nd.smc}, dir=${effSide || 'any'}, within=${within}) -> ${matched}`)
+      return matched
+    }
+
+    const within = readWithin(nd, 1, 200)
+    if (within <= 1) {
+      return evalSingleLeafAt(nd, barBackFromTail, evalSide, recordTrace)
+    }
+    for (let w = 0; w < within; w++) {
+      if (evalSingleLeafAt(nd, barBackFromTail + w, evalSide, w === 0 && recordTrace)) return true
+    }
+    return false
+  }
+
+  const requestedSide = rootDict.side as 'long' | 'short' | 'both' | undefined
+  if (requestedSide === 'long' || requestedSide === 'short') {
+    const hit = evalNodeAt(validated, 0, requestedSide, true)
+    return { hit, details }
+  }
+  if (requestedSide === 'both' || treeUsesDirectionalSignals(validated)) {
+    const longHit = evalNodeAt(validated, 0, 'long', true)
+    if (longHit) {
+      details.push('directional(long) -> true')
+      return { hit: true, details }
+    }
+    const shortHit = evalNodeAt(validated, 0, 'short', true)
+    if (shortHit) details.push('directional(short) -> true')
+    return { hit: shortHit, details }
+  }
+
+  const hit = evalNodeAt(validated, 0, undefined, true)
+  return { hit, details }
+}

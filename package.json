@@ -1,10 +1,10 @@
 {
   "name": "dsh-crypto-assistant",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "type": "module",
   "license": "MIT",
   "author": "roomfull",
-  "description": "在 DSH 侧栏与对话中看盘、量化研究与安全拟单：免登录直连现货/永续实时流、SMC 聪明钱结构、四维评分与本机 SQLite 历史回测，内置 19 个对话工具与本人确认交易护栏",
+  "description": "在 DSH 侧栏与对话中看盘、量化研究、事件唤醒与受控交易：免登录直连现货/永续实时流、SMC 聪明钱结构、四维评分与本机 SQLite 历史回测，内置 21 个对话工具、零 Token 事件唤醒 Hook、Paper/Live 隔离交易计划与硬风控护栏",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",

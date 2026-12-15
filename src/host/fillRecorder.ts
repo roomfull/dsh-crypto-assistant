@@ -8,6 +8,84 @@ import { day } from '../research/history'
 import { requireOK } from '../research/rules'
 import { msg, type Dict } from '../shared/model'
 import { sanitizeMessage } from './catalog'
+import type { UmOrderEvent } from './autoGateway'
+
+export type UmAccountUpdateEvent = {
+  accountKey: string
+  reason: string
+  symbols: string[]
+  eventTime: number
+}
+
+export function parseUmStreamAccountUpdate(e: Dict, accountKey: string): UmAccountUpdateEvent | null {
+  if (!e || typeof e !== 'object' || e.e !== 'ACCOUNT_UPDATE') return null
+  const a = e.a && typeof e.a === 'object' ? e.a : {}
+  const rawPositions = Array.isArray(a.P) ? a.P : []
+  const symbols = [...new Set<string>(rawPositions.map((p: any) => String(p?.s || '')).filter(Boolean))]
+  return {
+    accountKey,
+    reason: String(a.m || 'UPDATE'),
+    symbols,
+    eventTime: Number(e.T ?? e.E ?? Date.now()),
+  }
+}
+
+export function parseUmStreamOrderEvent(e: Dict, accountKey: string): UmOrderEvent | null {
+  if (!e || typeof e !== 'object') return null
+  if (e.e === 'ORDER_TRADE_UPDATE' && e.o && typeof e.o === 'object') {
+    const o = e.o
+    const ot = String(o.ot || o.o || '')
+    const isAlgo = Boolean(
+      o.si || ['STOP_MARKET', 'TAKE_PROFIT_MARKET', 'STOP', 'TAKE_PROFIT', 'TRAILING_STOP_MARKET'].includes(ot),
+    )
+    return {
+      env: 'live',
+      accountKey,
+      symbol: String(o.s || ''),
+      orderId: String(isAlgo && o.si ? o.si : (o.i ?? '')),
+      clientOrderId: String(o.c ?? ''),
+      isAlgo,
+      side: o.S === 'SELL' ? 'SELL' : 'BUY',
+      positionSide: (['LONG', 'SHORT'].includes(String(o.ps)) ? o.ps : 'BOTH') as 'BOTH' | 'LONG' | 'SHORT',
+      orderType: String(o.o || ot),
+      status: String(o.X || 'NEW').toUpperCase() as UmOrderEvent['status'],
+      origQty: String(o.q ?? '0'),
+      executedQty: String(o.z ?? o.l ?? '0'),
+      avgPrice: String(o.ap ?? o.L ?? '0'),
+      price: String(o.p ?? '0'),
+      stopPrice: String(o.sp ?? '0'),
+      reduceOnly: Boolean(o.R),
+      realizedPnl: String(o.rp ?? '0'),
+      feeUsdt: o.N === 'USDT' ? String(o.n ?? '0') : '0',
+      eventTime: Number(e.T ?? e.E ?? Date.now()),
+    }
+  }
+  if (e.e === 'ALGO_UPDATE' && e.o && typeof e.o === 'object') {
+    const o = e.o
+    return {
+      env: 'live',
+      accountKey,
+      symbol: String(o.s || ''),
+      orderId: String(o.aid ?? ''),
+      clientOrderId: String(o.caid ?? ''),
+      isAlgo: true,
+      side: o.S === 'SELL' ? 'SELL' : 'BUY',
+      positionSide: (['LONG', 'SHORT'].includes(String(o.ps)) ? o.ps : 'BOTH') as 'BOTH' | 'LONG' | 'SHORT',
+      orderType: String(o.o || 'STOP_MARKET'),
+      status: String(o.X || 'NEW').toUpperCase() as UmOrderEvent['status'],
+      origQty: String(o.q ?? '0'),
+      executedQty: String(o.aq ?? (o.X === 'FILLED' ? (o.q ?? '0') : '0')),
+      avgPrice: String(o.ap ?? o.tp ?? '0'),
+      price: String(o.p ?? '0'),
+      stopPrice: String(o.tp ?? '0'),
+      reduceOnly: Boolean(o.R ?? true),
+      realizedPnl: '0',
+      feeUsdt: '0',
+      eventTime: Number(e.T ?? e.E ?? Date.now()),
+    }
+  }
+  return null
+}
 export async function fillWindow(
   read: (args: Dict) => Promise<Dict[]>,
   pair: string,
@@ -50,6 +128,8 @@ export class FillRecorder {
   private flushTimer?: NodeJS.Timeout
   private pairs = new Set<string>()
   state: Dict = { stream: false }
+  onOrderEvent?: (ev: UmOrderEvent) => void
+  onAccountUpdate?: (ev: UmAccountUpdateEvent) => void
   constructor(
     private api: BinanceMcp,
     private research: Research,
@@ -108,6 +188,20 @@ export class FillRecorder {
           if (e.e === 'listenKeyExpired') {
             ws.terminate()
             return
+          }
+          const uid = this.store.uid(this.api.account)
+          const accountKey = 'live:uid:' + (uid || 'unbound')
+          const acctUpdate = parseUmStreamAccountUpdate(e, accountKey)
+          if (acctUpdate) {
+            try {
+              this.onAccountUpdate?.(acctUpdate)
+            } catch {}
+          }
+          const streamOrder = parseUmStreamOrderEvent(e, accountKey)
+          if (streamOrder) {
+            try {
+              this.onOrderEvent?.(streamOrder)
+            } catch {}
           }
           const f = normalizeFill(e)
           if (f) this.accept([f])

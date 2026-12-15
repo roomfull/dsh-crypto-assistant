@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -41,7 +41,9 @@ try {
       },
     },
   })
-  assert.equal(tools.size, 19)
+  assert.equal(tools.size, 21)
+  assert.ok(tools.has('trade_plan'))
+  assert.ok(tools.has('hook_manage'))
   for (const op of ['trialReview', 'trialApprove', 'trialDiscard', 'trialRecheck']) assert.ok(!tools.has(op))
   assert.equal(tools.has('spot_trial'), false)
   const library = await tools.get('strategy_library').execute({ action: 'list' })
@@ -150,7 +152,9 @@ try {
       body: JSON.stringify({ op: 'status' }),
     }),
   )
-  assert.equal((await pref.json()).value.extra, true)
+  const prefJson = (await pref.json()).value
+  assert.equal(prefJson.extra, false)
+  assert.equal(prefJson.quant.mode, 'manual')
   const alerts = tools.get('alert_manage')
   const added = JSON.parse(
     (
@@ -349,6 +353,145 @@ try {
   await cancel(2)
   assert.equal(calls.filter((n) => n === requestName).length, 1)
   assert.equal(calls.filter((n) => n === 'spot.deleteOrder').length, 2)
+
+  // End-to-end offline smoke verification of Paper mode, hook_manage (DSL sequence/oi), trade_plan (SL/TP lifecycle), and isolated workspace mirror.
+  const smokeWs = join(tmp, 'quant-ws')
+  mkdirSync(smokeWs, { recursive: true })
+  const origChart = app.feed.chart.bind(app.feed)
+  const origPin = app.feed.pinDetail.bind(app.feed)
+  const origUnpin = app.feed.unpinDetail.bind(app.feed)
+  app.paperUm.setQuoteProvider((sym) => ({
+    symbol: sym,
+    markPrice: 100000,
+    bidPrice: 99995,
+    askPrice: 100005,
+    lastPrice: 100000,
+    quoteTs: Date.now(),
+    fundingRate: 0.0001,
+    oi: 25000,
+    stepSize: '0.001',
+    tickSize: '0.1',
+    minQty: '0.001',
+    minNotional: 5,
+  }))
+  app.feed.pinDetail = (m, s, i, mark) => [m, s, i, Boolean(mark)].join(':')
+  app.feed.unpinDetail = () => {}
+  app.feed.chart = async () => {
+    const now = Date.now()
+    return {
+      bars: Array.from({ length: 40 }, (_, i) => ({
+        time: Math.floor((now - (40 - i) * 60_000) / 1000),
+        end: i < 39 ? now - (39 - i) * 60_000 - 1 : now + 60_000,
+        open: 99800 + i * 5,
+        high: 99900 + i * 6,
+        low: 99750 + i * 4,
+        close: 99850 + i * 5,
+        volume: 100 + i * 2,
+      })),
+    }
+  }
+  try {
+    const qCfg = (await call('quantConfig', { mode: 'paper', workspacePath: smokeWs })).value
+    assert.equal(qCfg.mode, 'paper')
+    assert.equal(qCfg.maxDailyWakeups, 0)
+
+    const hookTool = tools.get('hook_manage')
+    const dryRes = JSON.parse(
+      (
+        await hookTool.execute(
+          {
+            action: 'dry_run',
+            symbol: 'BTCUSDT',
+            interval: '15m',
+            kind: 'dsl',
+            spec: {
+              expr: {
+                sequence: [
+                  { field: 'close', op: 'gt', value: 90000 },
+                  { field: 'oi', op: 'gt', value: 10000 },
+                ],
+              },
+            },
+          },
+          session,
+        )
+      ).text,
+    )
+    assert.equal(dryRes.matchedNow, true)
+
+    const createdHook = JSON.parse(
+      (
+        await hookTool.execute(
+          {
+            action: 'create',
+            symbol: 'BTCUSDT',
+            interval: '15m',
+            kind: 'dsl',
+            prompt: 'Smoke DSL hook',
+            spec: { expr: { field: 'oi', op: 'gt', value: 10000 } },
+          },
+          session,
+        )
+      ).text,
+    )
+    assert.equal(createdHook.hook.status, 'active')
+    await hookTool.execute({ action: 'remove', id: createdHook.hook.id }, session)
+
+    const planTool = tools.get('trade_plan')
+    const openedPlan = JSON.parse(
+      (
+        await planTool.execute(
+          {
+            action: 'open',
+            symbol: 'BTCUSDT',
+            side: 'LONG',
+            entryType: 'MARKET',
+            quantity: '0.002',
+            leverage: 3,
+            stopLossPrice: 98000,
+            takeProfitPrice: 104000,
+            strategyId: 'smoke-strategy',
+            strategyVersion: 'v1',
+            thesis: 'Offline smoke test',
+          },
+          session,
+        )
+      ).text,
+    )
+    assert.equal(openedPlan.status, 'PROTECTED')
+    assert.ok(openedPlan.slOrderId)
+    assert.ok(openedPlan.tpOrderId)
+
+    const planStatus = JSON.parse((await planTool.execute({ action: 'status' }, session)).text)
+    assert.equal(planStatus.authMode, 'paper')
+    assert.equal(planStatus.activePlans.length, 1)
+
+    const closedPlan = JSON.parse(
+      (await planTool.execute({ action: 'close', planId: openedPlan.planId, reason: 'SMOKE_CLOSE' }, session)).text,
+    )
+    assert.equal(closedPlan.status, 'CLOSED')
+
+    await planTool.execute(
+      {
+        action: 'log_decision',
+        symbol: 'BTCUSDT',
+        decision: 'SKIP',
+        strategyId: 'smoke-strategy',
+        strategyVersion: 'v1',
+        reason: 'Smoke skip record',
+      },
+      session,
+    )
+    assert.equal(existsSync(join(smokeWs, 'records', 'trades.jsonl')), true)
+    assert.equal(existsSync(join(smokeWs, 'records', 'decisions.jsonl')), true)
+    await call('quantConfig', { mode: 'manual', workspacePath: '' })
+  } finally {
+    app.paperUm.setQuoteProvider(undefined)
+    app.feed.chart = origChart
+    app.feed.pinDetail = origPin
+    app.feed.unpinDetail = origUnpin
+  }
+
   app.api.stop()
   const password = crypto.randomUUID()
   assert.equal((await call('unlockVault', { password, create: true })).value, true)
@@ -357,7 +500,7 @@ try {
   assert.ok(!JSON.stringify(after).includes(password))
   assert.ok(!after.connected)
   console.log(
-    '已验证插件注册、空白账户、本地解锁、提醒、19 个对话工具、报表链接、验收期间模拟撤单、UID 筛选及分页清除',
+    '已验证插件注册、空白账户、本地解锁、提醒、21 个对话工具、模拟盘 trade_plan 保护单闭环、hook_manage DSL 求值、报表链接、验收期间模拟撤单、UID 筛选及分页清除',
   )
 } finally {
   await dispose?.()

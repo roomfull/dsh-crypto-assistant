@@ -35,7 +35,10 @@ const order = {
     required: ['symbol', 'quantity'],
   },
 }
-const balance = { name: 'spot_get_account', inputSchema: { type: 'object', properties: {} } }
+const balance = {
+  name: 'spot.getAccount',
+  inputSchema: { type: 'object', properties: {} },
+}
 test('仅收原生名称，布尔与字符串双向兼容，超双精度长整数与18位小数原样保留，跳过单个损坏定义', () => {
   const c = new NativeToolCatalog([
     order,
@@ -395,7 +398,7 @@ test('旧客户端身份留下的授权要求重新登录，不静默沿用', as
 test('原生网关端到端分页，新工具逐次确认，刷新失败继续使用原目录', async (t) => {
   const fixture: Tool[] = JSON.parse(readFileSync(new URL('./native-tools.json', import.meta.url), 'utf8'))
   const account = 'sample',
-    unknown = { ...balance, name: 'spot.newFeature' }
+    unknown = { name: 'spot.newFeature', inputSchema: { type: 'object', properties: {} } }
   const spot = fixture.find((t) => t.name === 'spot.tickerPrice')!
   const calls: Dict[] = []
   let failed = false
@@ -448,12 +451,13 @@ test('原生网关端到端分页，新工具逐次确认，刷新失败继续�
   c.stop()
   await c.connect()
   assert.equal(c.catalog.get(unknown.name).internal, false)
-  assert.equal((await c.read(unknown.name, {})).symbol, 'BTCUSDC')
+  assert.equal(c.catalog.get(unknown.name).readOnly, false)
+  await assert.rejects(c.read(unknown.name, {}), /非只读/)
   failed = true
   await assert.rejects(c.refresh())
   assert.ok(c.writable)
   await c.invoke(unknown.name, {}, { account })
-  assert.equal(calls.length, 3)
+  assert.equal(calls.length, 2)
 })
 test('服务端验证等待本人选择，验证过期或被拒绝不会重放', async (t) => {
   const c = new BinanceMcp({ get: async () => null, erase: async () => {}, save: async () => {} })

@@ -519,8 +519,8 @@ export function SchemaForm({
             <small>
               {isCancel
                 ? '单击撤销该笔委托'
-                : isOrder && !ctx.status.extra
-                  ? '二次确认已关闭，点击将直接提交。'
+                : isOrder
+                  ? '需本人点击提交后发送真实委托。'
                   : '提交前将在插件内复核。'}
             </small>
           )}
