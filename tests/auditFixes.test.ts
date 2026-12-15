@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '../src/host/store'
@@ -21,6 +21,8 @@ const allCatalogTools: Tool[] = JSON.parse(readFileSync(new URL('./catalog-2.1.j
 
 test('[Audit-1 & 2] LiveUmGateway 真实合约杠杆核查（无仓压降/有仓硬拦）、快照禁吞错及单向持仓反向开仓拦截', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-audit-1-2-'))
+  mkdirSync(join(dir, 'strategies', 'audit-test'), { recursive: true })
+  writeFileSync(join(dir, 'strategies', 'audit-test', 'v1.md'), '# audit-test v1\n')
   const store = new Store(join(dir, 'audit12.sqlite'))
   const feeds = new Feeds(store, async () => [])
   t.after(() => {
@@ -188,6 +190,10 @@ test('[Audit-1 & 2] LiveUmGateway 真实合约杠杆核查（无仓压降/有仓
 
 test('[Audit-3] TradePlan 状态机：部分成交止盈同步扩容、离线止盈对账撤残留止损、EMERGENCY_CLOSING 断网重试自愈', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-audit-3-'))
+  for (const sid of ['audit-tp', 'audit-emerg']) {
+    mkdirSync(join(dir, 'strategies', sid), { recursive: true })
+    writeFileSync(join(dir, 'strategies', sid, 'v1.md'), `# ${sid} v1\n`)
+  }
   const store = new Store(join(dir, 'audit3.sqlite'))
   t.after(() => {
     store.close()

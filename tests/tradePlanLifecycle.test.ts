@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '../src/host/store'
@@ -18,6 +18,8 @@ import type {
 
 function createMockLiveHarness(t: test.TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-plan-fsm-'))
+  mkdirSync(join(dir, 'strategies', 'um-trend-pullback'), { recursive: true })
+  writeFileSync(join(dir, 'strategies', 'um-trend-pullback', 'v1.md'), '# um-trend-pullback v1\n')
   const store = new Store(join(dir, 'test.sqlite'))
   t.after(() => {
     store.close()

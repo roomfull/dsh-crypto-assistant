@@ -5,7 +5,15 @@ import { RiskGuard, utc8DayKey } from './riskGuard'
 import type { TradePlanManager, PlanWakeNotice } from './tradePlan'
 import type { UmExecutionPort, UmOrderEvent } from './autoGateway'
 import type { WorkspaceMirror } from './workspaceMirror'
-import { evaluateHookExpr, exprNeedsHigherBars, validateHookExpr, type HookExpr, type HookEvalInput } from './hookDsl'
+import {
+  evaluateHookExpr,
+  exprNeedsCapitalData,
+  exprNeedsHigherBars,
+  validateHookExpr,
+  type HookExpr,
+  type HookEvalInput,
+} from './hookDsl'
+import type { Funding, Metric } from '../research/engine'
 import { check } from './rules'
 import { period, type Dict } from '../shared/model'
 
@@ -47,7 +55,7 @@ export type OutboxItem = {
   priority: HookPriority
   summary: string
   payload: string
-  status: 'pending' | 'delivering' | 'delivered' | 'paused_archived' | 'dead_letter'
+  status: 'pending' | 'delivering' | 'delivered' | 'paused_archived' | 'paused_env' | 'dead_letter'
   attempts: number
   nextRetryAt: number
   lastError: string
@@ -382,48 +390,114 @@ export class HookEngine {
       bidPrice: 0,
       askPrice: 0,
       change24h: 0,
-      fundingRate: 0,
+      fundingRate: undefined,
       oi: undefined,
     }
     try {
       const port = this.resolvePort(env)
       const q = await port.getMarketQuote(symbol)
       const feedItem = this.feeds.item('um', symbol)
+      const markItem = this.feeds.currentMark(symbol)
+      const rawFunding = q.fundingRate ?? (markItem?.lastFundingRate != null ? Number(markItem.lastFundingRate) : undefined)
       quote = {
         lastPrice: q.lastPrice,
         markPrice: q.markPrice,
         bidPrice: q.bidPrice,
         askPrice: q.askPrice,
         change24h: Number(feedItem?.change ?? 0),
-        fundingRate: Number(q.fundingRate ?? this.feeds.currentMark(symbol)?.lastFundingRate ?? 0),
+        fundingRate: rawFunding != null && Number.isFinite(rawFunding) ? Number(rawFunding) : undefined,
         oi: q.oi ?? (feedItem?.oi != null ? Number(feedItem.oi) : undefined),
       }
     } catch {
       const t = this.feeds.item('um', symbol)
       const m = this.feeds.currentMark(symbol)
       const px = Number(m?.markPrice ?? t?.price ?? 0)
+      const rawFunding = m?.lastFundingRate != null ? Number(m.lastFundingRate) : undefined
       quote = {
         lastPrice: Number(t?.price ?? px),
         markPrice: px,
         bidPrice: px,
         askPrice: px,
         change24h: Number(t?.change ?? 0),
-        fundingRate: Number(m?.lastFundingRate ?? 0),
+        fundingRate: rawFunding != null && Number.isFinite(rawFunding) ? rawFunding : undefined,
         oi: t?.oi != null ? Number(t.oi) : undefined,
       }
     }
 
     let closedBars: HookEvalInput['closedBars'] = []
     let higherBars: HookEvalInput['higherBars'] = undefined
+    let metrics: Metric[] | undefined = undefined
+    let funding: Funding[] | undefined = undefined
     try {
       const chart = await this.feeds.chart({ market: 'um', symbol, interval, stream: true })
       const now = Date.now()
       closedBars = (chart.bars || []).filter((b) => b.end < now)
-      const higherIv = exprForHigher ? exprNeedsHigherBars(exprForHigher) : null
-      if (higherIv && higherIv !== interval) {
-        const hChart = await this.feeds.chart({ market: 'um', symbol, interval: period(higherIv), stream: false }).catch(() => null)
-        if (hChart?.bars) {
-          higherBars = hChart.bars.filter((b) => b.end < now)
+      const higherIv = exprForHigher ? exprNeedsHigherBars(exprForHigher, interval) : null
+      if (higherIv) {
+        if (period(higherIv) === interval) {
+          higherBars = closedBars
+        } else {
+          const hChart = await this.feeds
+            .chart({ market: 'um', symbol, interval: period(higherIv), stream: false })
+            .catch(() => null)
+          if (hChart?.bars) {
+            higherBars = hChart.bars.filter((b) => b.end < now)
+          }
+        }
+      }
+      // Aligned A1: On-demand cached 5m derivatives metrics (OI change + long/short ratio) & settled fundingRate series
+      // so live Hook `score`, `oi`, `ratio`, and `funding` use the EXACT same data & formula as strategy_backtest!
+      if (exprForHigher && exprNeedsCapitalData(exprForHigher)) {
+        const encSym = encodeURIComponent(symbol)
+        const [oiRaw, ratioRaw, fundingRaw] = await Promise.all([
+          this.feeds
+            .get(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${encSym}&period=5m&limit=60`, 60_000, true)
+            .catch(() => null),
+          this.feeds
+            .get(
+              `https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${encSym}&period=5m&limit=60`,
+              60_000,
+              true,
+            )
+            .catch(() => null),
+          this.feeds
+            .get(`https://fapi.binance.com/fapi/v1/fundingRate?symbol=${encSym}&limit=10`, 300_000, true)
+            .catch(() => null),
+        ])
+        if (Array.isArray(oiRaw) && Array.isArray(ratioRaw)) {
+          const ratioMap = new Map<number, number>()
+          for (const r of ratioRaw) {
+            const ts = Number(r?.timestamp)
+            const val = Number(r?.longShortRatio)
+            if (Number.isFinite(ts) && Number.isFinite(val) && val > 0) ratioMap.set(ts, val)
+          }
+          const joined: Metric[] = []
+          for (const r of oiRaw) {
+            const ts = Number(r?.timestamp)
+            const oiVal = Number(r?.sumOpenInterest)
+            const rat = ratioMap.get(ts)
+            if (Number.isFinite(ts) && Number.isFinite(oiVal) && oiVal >= 0 && rat != null) {
+              joined.push({ ts, oi: oiVal, ratio: rat })
+            }
+          }
+          joined.sort((a, b) => a.ts - b.ts)
+          if (joined.length > 0) metrics = joined
+        }
+        if (Array.isArray(fundingRaw)) {
+          const parsedFunding: Funding[] = []
+          for (const r of fundingRaw) {
+            const ts = Number(r?.fundingTime)
+            const rate = Number(r?.fundingRate)
+            if (Number.isFinite(ts) && Number.isFinite(rate)) {
+              parsedFunding.push({
+                ts,
+                rate,
+                ...(Number(r?.markPrice) > 0 ? { mark: Number(r.markPrice) } : {}),
+              })
+            }
+          }
+          parsedFunding.sort((a, b) => a.ts - b.ts)
+          if (parsedFunding.length > 0) funding = parsedFunding
         }
       }
     } catch {}
@@ -466,6 +540,8 @@ export class HookEngine {
         quote,
         closedBars,
         ...(higherBars ? { higherBars } : {}),
+        ...(metrics ? { metrics } : {}),
+        ...(funding ? { funding } : {}),
         prevQuotePrice: prevQuotePrice ?? undefined,
         unfilledAgeSec,
         position,
@@ -693,6 +769,7 @@ export class HookEngine {
           if (plan.entryClientId) targets.push({ symbol: plan.symbol, clientOrderId: plan.entryClientId, orderId: plan.entryOrderId || undefined, isAlgo: false })
           if (plan.slClientId) targets.push({ symbol: plan.symbol, clientOrderId: plan.slClientId, orderId: plan.slOrderId || undefined, isAlgo: true })
           if (plan.tpClientId) targets.push({ symbol: plan.symbol, clientOrderId: plan.tpClientId, orderId: plan.tpOrderId || undefined, isAlgo: true })
+          if (plan.closeClientId) targets.push({ symbol: plan.symbol, clientOrderId: plan.closeClientId, orderId: plan.closeOrderId || undefined, isAlgo: false })
         }
       } else if (s.clientOrderId || s.orderId) {
         targets.push({
@@ -1062,6 +1139,38 @@ export class HookEngine {
     }
   }
 
+  /**
+   * P1-2: Prevent pending non-CRITICAL wakeups from a previous environment (e.g. Paper) from waking the session
+   * after the user switches authorization mode (e.g. to Live or Manual).
+   */
+  pauseInactiveEnvOutbox(activeMode: 'manual' | 'paper' | 'live', activeAccountKey?: string): number {
+    for (const [bucketKey, timer] of this.coalesceTimers.entries()) {
+      if (activeMode === 'manual' || !bucketKey.startsWith(`${activeMode}:${activeAccountKey ?? ''}`)) {
+        clearTimeout(timer)
+        this.coalesceTimers.delete(bucketKey)
+      }
+    }
+    if (activeMode === 'manual') {
+      const res = this.store.db
+        .prepare(
+          `UPDATE hook_outbox
+           SET status='paused_env', last_error='已切换至手动确认模式，挂起原环境待发送唤醒'
+           WHERE status='pending' AND priority != 'CRITICAL'`,
+        )
+        .run()
+      return Number(res.changes ?? 0)
+    }
+    const res = this.store.db
+      .prepare(
+        `UPDATE hook_outbox
+         SET status='paused_env', last_error='交易环境已切换，挂起非当前环境待发送唤醒'
+         WHERE status='pending' AND priority != 'CRITICAL'
+           AND (env != ? OR (? != '' AND account_key != ?))`,
+      )
+      .run(activeMode, activeAccountKey || '', activeAccountKey || '')
+    return Number(res.changes ?? 0)
+  }
+
   async processOutbox(now = Date.now()): Promise<void> {
     if (this.deliveringOutbox || !this.hostCtx) return
     const due = this.store.db
@@ -1078,6 +1187,24 @@ export class HookEngine {
         const sessionId = String(row.session_id || '')
         if (!sessionId) {
           this.store.db.prepare(`UPDATE hook_outbox SET status='delivered', delivered_at=? WHERE id=?`).run(Date.now(), id)
+          continue
+        }
+
+        // P1-2: Never deliver non-CRITICAL notifications across a switched/inactive trading environment!
+        const rowPrio = String(row.priority || 'SIGNAL') as HookPriority
+        const curMode = this.risk.config.mode
+        const rowEnv = row.env === 'live' ? 'live' : 'paper'
+        const expectedAccKey =
+          curMode === 'live' ? 'live:uid:' + (this.risk.config.boundLiveUid || 'unbound') : 'paper:default'
+        if (
+          rowPrio !== 'CRITICAL' &&
+          (curMode === 'manual' || rowEnv !== curMode || String(row.account_key || '') !== expectedAccKey)
+        ) {
+          this.store.db
+            .prepare(
+              `UPDATE hook_outbox SET status='paused_env', last_error='交易环境已切换，取消跨环境唤醒投递' WHERE id=?`,
+            )
+            .run(id)
           continue
         }
 
@@ -1156,7 +1283,7 @@ export class HookEngine {
               throw Error('宿主未提供 sessions.flush 持久化确认服务')
             }
             const flushed = await sessionsSvc.flush(agent.session)
-            if (!flushed) throw Error('Session 持久化未确认落盘 (flush=false)')
+            if (flushed !== true) throw Error('Session 持久化未确认落盘 (flush=false / 未返回严格 true)')
           }
 
           const deliveredAt = Date.now()

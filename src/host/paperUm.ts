@@ -44,6 +44,8 @@ export class PaperUmGateway implements UmExecutionPort {
   onOrderEvent?: (ev: UmOrderEvent) => void
   onReset?: () => void
   private seq = 1000
+  private resetEpoch = 0
+  private activeTickPromise: Promise<void> | null = null
   private quoteOverride?: QuoteProvider
   private rulesCache = new Map<string, { until: number; stepSize: string; tickSize: string; minQty: string; minNotional: number }>()
 
@@ -137,6 +139,7 @@ export class PaperUmGateway implements UmExecutionPort {
 
   reset(initialUsdt = DEFAULT_PAPER_CAPITAL) {
     check(Number.isFinite(initialUsdt) && initialUsdt >= 100 && initialUsdt <= 1e8, '模拟本金须在 100 至 1亿 USDT 之间')
+    this.resetEpoch++
     const k = this.accountKey()
     const now = Date.now()
     this.store.db.exec('BEGIN')
@@ -199,9 +202,8 @@ export class PaperUmGateway implements UmExecutionPort {
     const lastPrice = Number(ticker?.price ?? markPrice)
     const realBid = Number(bookTick?.bidPrice ?? 0)
     const realAsk = Number(bookTick?.askPrice ?? 0)
-    const halfSlip = markPrice > 0 ? new Decimal(markPrice).mul(DEFAULT_SLIPPAGE_RATE).toNumber() : 0
-    const bidPrice = realBid > 0 ? realBid : markPrice > 0 ? Number((markPrice - halfSlip).toFixed(6)) : 0
-    const askPrice = realAsk > 0 ? realAsk : markPrice > 0 ? Number((markPrice + halfSlip).toFixed(6)) : 0
+    const bidPrice = realBid > 0 ? realBid : markPrice > 0 ? markPrice : 0
+    const askPrice = realAsk > 0 ? realAsk : markPrice > 0 ? markPrice : 0
     const quoteTs = Number(bookTick?.time ?? mark?.time ?? ticker?.ts ?? 0)
     const fundingRate = mark?.lastFundingRate != null ? Number(mark.lastFundingRate) : undefined
     const nextFundingTime = mark?.nextFundingTime != null ? Number(mark.nextFundingTime) : undefined
@@ -440,12 +442,41 @@ export class PaperUmGateway implements UmExecutionPort {
     })
   }
 
-  private applyFill(order: StoredPaperOrder, fillPrice: number, isMaker: boolean): { realizedPnl: number; feeUsdt: number } {
+  /**
+   * IV-3: Apply 2 bps market/stop impact slippage ON TOP OF top-of-book bid/ask (whether real L1 bookTicker or mark fallback).
+   */
+  private marketImpactPrice(side: 'BUY' | 'SELL', quote: UmMarketQuote): number {
+    const base = side === 'BUY' ? (quote.askPrice || quote.markPrice) : (quote.bidPrice || quote.markPrice)
+    if (!(base > 0)) return 0
+    const slipped =
+      side === 'BUY'
+        ? new Decimal(base).mul(new Decimal(1).plus(DEFAULT_SLIPPAGE_RATE))
+        : new Decimal(base).mul(new Decimal(1).minus(DEFAULT_SLIPPAGE_RATE))
+    return Number(slipped.toFixed(6))
+  }
+
+  private applyFill(
+    order: StoredPaperOrder,
+    fillPrice: number,
+    isMaker: boolean,
+    requireActiveInDb = false,
+  ): { realizedPnl: number; feeUsdt: number } {
+    const k = this.accountKey()
+    const now = Date.now()
+    if (requireActiveInDb) {
+      // P1-1: Atomic SQLite claim prevents duplicate fills or resurrecting deleted orders after reset()!
+      const claimed = this.store.db
+        .prepare(
+          `UPDATE paper_um_orders SET status='FILLING', updated_at=?
+           WHERE account_key=? AND order_id=? AND status IN ('NEW','PARTIALLY_FILLED')`,
+        )
+        .run(now, k, order.orderId)
+      if (Number(claimed.changes ?? 0) === 0) return { realizedPnl: 0, feeUsdt: 0 }
+    }
     const qty = new Decimal(order.origQty).minus(order.executedQty)
     if (qty.lte(0)) return { realizedPnl: 0, feeUsdt: 0 }
     const feeRate = isMaker ? MAKER_FEE_RATE : TAKER_FEE_RATE
     let fee = qty.mul(fillPrice).mul(feeRate)
-    const k = this.accountKey()
     const existingRow = this.store.db
       .prepare('SELECT * FROM paper_um_positions WHERE account_key=? AND symbol=?')
       .get(k, order.symbol) as any
@@ -454,7 +485,6 @@ export class PaperUmGateway implements UmExecutionPort {
     let realized = new Decimal(0)
     let capturedMfe: number | undefined
     let capturedMae: number | undefined
-    const now = Date.now()
     const lev = this.getSymbolLeverageSync(order.symbol)
     const initFundingAnchor = Math.floor(now / FUNDING_INTERVAL_MS) * FUNDING_INTERVAL_MS
 
@@ -620,7 +650,7 @@ export class PaperUmGateway implements UmExecutionPort {
     }
 
     if (req.type === 'MARKET') {
-      const fillPx = req.side === 'BUY' ? (quote.askPrice || quote.markPrice) : (quote.bidPrice || quote.markPrice)
+      const fillPx = this.marketImpactPrice(req.side, quote)
       this.saveOrder(order)
       this.applyFill(order, fillPx, false)
       return order
@@ -738,7 +768,7 @@ export class PaperUmGateway implements UmExecutionPort {
     }
     this.saveOrder(order)
     if (req.type === 'MARKET') {
-      const fillPx = req.side === 'BUY' ? (quote.askPrice || quote.markPrice) : (quote.bidPrice || quote.markPrice)
+      const fillPx = this.marketImpactPrice(req.side, quote)
       this.applyFill(order, fillPx, false)
     } else {
       const limitPx = Number(req.price)
@@ -789,6 +819,16 @@ export class PaperUmGateway implements UmExecutionPort {
   }
 
   async tick(now = Date.now()): Promise<void> {
+    if (this.activeTickPromise) return this.activeTickPromise
+    const run = this.runTickInternal(now).finally(() => {
+      if (this.activeTickPromise === run) this.activeTickPromise = null
+    })
+    this.activeTickPromise = run
+    return run
+  }
+
+  private async runTickInternal(now: number): Promise<void> {
+    const startEpoch = this.resetEpoch
     const k = this.accountKey()
     const openRows = this.store.db
       .prepare(`SELECT * FROM paper_um_orders WHERE account_key=? AND status IN ('NEW','PARTIALLY_FILLED') ORDER BY created_at ASC`)
@@ -802,10 +842,14 @@ export class PaperUmGateway implements UmExecutionPort {
     const quotes = new Map<string, UmMarketQuote>()
     for (const sym of symbols) {
       const q = await this.getMarketQuote(sym).catch(() => null)
+      if (this.resetEpoch !== startEpoch) return
       if (q && q.markPrice > 0 && Math.abs(now - q.quoteTs) <= 30_000) quotes.set(sym, q)
     }
+    if (this.resetEpoch !== startEpoch) return
 
-    for (const p of posList) {
+    const freshPositions = this.loadPositions()
+    for (const p of freshPositions) {
+      if (this.resetEpoch !== startEpoch) return
       const q = quotes.get(p.symbol)
       if (!q) continue
       this.settleFundingForPosition(p, q, now)
@@ -822,13 +866,14 @@ export class PaperUmGateway implements UmExecutionPort {
     }
 
     for (const o of openRows) {
+      if (this.resetEpoch !== startEpoch) return
       const q = quotes.get(o.symbol)
       if (!q) continue
       if (!o.isAlgo && o.type === 'LIMIT') {
         const px = Number(o.price)
         const ref = o.side === 'BUY' ? (q.askPrice || q.lastPrice || q.markPrice) : (q.bidPrice || q.lastPrice || q.markPrice)
         const hit = o.side === 'BUY' ? ref <= px : ref >= px
-        if (hit) this.applyFill(o, px, true)
+        if (hit) this.applyFill(o, px, true, true)
       } else if (o.isAlgo && (o.type === 'STOP_MARKET' || o.type === 'TAKE_PROFIT_MARKET')) {
         const trig = Number(o.stopPrice)
         const hit =
@@ -840,8 +885,8 @@ export class PaperUmGateway implements UmExecutionPort {
               ? q.markPrice >= trig
               : q.markPrice <= trig
         if (hit) {
-          const fillPx = o.side === 'BUY' ? (q.askPrice || q.markPrice) : (q.bidPrice || q.markPrice)
-          this.applyFill(o, fillPx, false)
+          const fillPx = this.marketImpactPrice(o.side, q)
+          this.applyFill(o, fillPx, false, true)
         }
       }
     }

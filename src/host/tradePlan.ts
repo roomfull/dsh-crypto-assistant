@@ -48,6 +48,9 @@ export type TradePlanRecord = {
   tpCoveredQty: string
   closeClientId: string
   closeOrderId: string
+  closeFilledQty: string
+  closeFeeUsdt: number
+  reconcileMisses: number
   unfilledTimeoutSec: number
   expiresAt: number | null
   wakeOnFill: boolean
@@ -90,6 +93,9 @@ export type ActivePlansBlockerCounts = {
 
 const TERMINAL_PLAN_STATES = new Set<PlanStatus>(['CLOSED', 'CANCELED', 'REJECTED'])
 const INVALID_PROTECTION_STATES = new Set(['CANCELED', 'EXPIRED', 'REJECTED'])
+const IN_FLIGHT_ALGO_STATES = new Set(['TRIGGERING', 'TRIGGERED'])
+const PROTECTION_SETTLE_GRACE_MS = 15_000
+const RECONCILE_NOT_FOUND_GRACE_MS = 15_000
 const makeClientId = (prefix: string) => prefix + randomUUID().replaceAll('-', '').slice(0, 28)
 
 function isMcpExtraVerificationError(err: unknown): boolean {
@@ -141,6 +147,9 @@ export class TradePlanManager {
         tp_covered_qty TEXT NOT NULL DEFAULT '0',
         close_client_id TEXT NOT NULL DEFAULT '',
         close_order_id TEXT NOT NULL DEFAULT '',
+        close_filled_qty TEXT NOT NULL DEFAULT '0',
+        close_fee_usdt REAL NOT NULL DEFAULT 0,
+        reconcile_misses INTEGER NOT NULL DEFAULT 0,
         unfilled_timeout_sec INTEGER NOT NULL DEFAULT 1800,
         expires_at INTEGER,
         wake_on_fill INTEGER NOT NULL DEFAULT 1,
@@ -205,6 +214,9 @@ export class TradePlanManager {
       `ALTER TABLE quant_plans ADD COLUMN tp_covered_qty TEXT NOT NULL DEFAULT '0'`,
       `ALTER TABLE quant_plans ADD COLUMN close_client_id TEXT NOT NULL DEFAULT ''`,
       `ALTER TABLE quant_plans ADD COLUMN close_order_id TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE quant_plans ADD COLUMN close_filled_qty TEXT NOT NULL DEFAULT '0'`,
+      `ALTER TABLE quant_plans ADD COLUMN close_fee_usdt REAL NOT NULL DEFAULT 0`,
+      `ALTER TABLE quant_plans ADD COLUMN reconcile_misses INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE quant_plans ADD COLUMN closed_at INTEGER`,
       `ALTER TABLE quant_plans ADD COLUMN last_protected_at INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE quant_experiments ADD COLUMN strategy_hash TEXT NOT NULL DEFAULT ''`,
@@ -263,6 +275,9 @@ export class TradePlanManager {
       tpCoveredQty: String(r.tp_covered_qty || '0'),
       closeClientId: String(r.close_client_id || ''),
       closeOrderId: String(r.close_order_id || ''),
+      closeFilledQty: String(r.close_filled_qty || '0'),
+      closeFeeUsdt: Number(r.close_fee_usdt ?? 0),
+      reconcileMisses: Number(r.reconcile_misses ?? 0),
       unfilledTimeoutSec: Number(r.unfilled_timeout_sec ?? 1800),
       expiresAt: r.expires_at != null ? Number(r.expires_at) : null,
       wakeOnFill: Boolean(r.wake_on_fill),
@@ -294,13 +309,13 @@ export class TradePlanManager {
         `INSERT OR REPLACE INTO quant_plans (
           plan_id, env, account_key, session_id, symbol, side, leverage, hedge_mode, status, entry_type,
           entry_price, target_qty, filled_qty, closed_qty, avg_entry_price, avg_exit_price, stop_loss_price, take_profit_price, entry_client_id, entry_order_id,
-          sl_client_id, sl_order_id, sl_covered_qty, tp_client_id, tp_order_id, tp_covered_qty, close_client_id, close_order_id, unfilled_timeout_sec, expires_at,
+          sl_client_id, sl_order_id, sl_covered_qty, tp_client_id, tp_order_id, tp_covered_qty, close_client_id, close_order_id, close_filled_qty, close_fee_usdt, reconcile_misses, unfilled_timeout_sec, expires_at,
           wake_on_fill, strategy_id, strategy_version, strategy_hash, memory_hash, model_id, thesis, market_snapshot, realized_pnl, fee_usdt,
           mfe_usdt, mae_usdt, close_reason, closed_day, closed_at, last_error, last_protected_at, created_at, updated_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?, ?
         )`,
@@ -334,6 +349,9 @@ export class TradePlanManager {
         p.tpCoveredQty,
         p.closeClientId,
         p.closeOrderId,
+        p.closeFilledQty,
+        p.closeFeeUsdt,
+        p.reconcileMisses,
         p.unfilledTimeoutSec,
         p.expiresAt,
         p.wakeOnFill ? 1 : 0,
@@ -370,6 +388,7 @@ export class TradePlanManager {
       activeOnly?: boolean
       symbol?: string
       closedAfter?: number
+      closedAfterPlanId?: string
       limit?: number
     } = {},
   ): TradePlanRecord[] {
@@ -391,12 +410,19 @@ export class TradePlanManager {
       clauses.push(`status NOT IN ('CLOSED','CANCELED','REJECTED')`)
     }
     if (filter.closedAfter != null && Number.isFinite(filter.closedAfter)) {
-      clauses.push(`closed_at IS NOT NULL AND closed_at > ?`)
-      params.push(Number(filter.closedAfter))
+      const ca = Number(filter.closedAfter)
+      if (filter.closedAfterPlanId) {
+        clauses.push(`closed_at IS NOT NULL AND (closed_at > ? OR (closed_at = ? AND plan_id > ?))`)
+        params.push(ca, ca, String(filter.closedAfterPlanId))
+      } else {
+        clauses.push(`closed_at IS NOT NULL AND closed_at > ?`)
+        params.push(ca)
+      }
     }
     const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : ''
-    const limit = filter.limit && filter.limit > 0 ? filter.limit : 50
-    const orderBy = filter.closedAfter != null ? 'ORDER BY closed_at ASC' : 'ORDER BY created_at DESC'
+    const defaultLimit = filter.activeOnly ? 500 : 50
+    const limit = filter.limit && filter.limit > 0 ? filter.limit : defaultLimit
+    const orderBy = filter.closedAfter != null ? 'ORDER BY closed_at ASC, plan_id ASC' : 'ORDER BY created_at DESC, plan_id DESC'
     return this.store.db
       .prepare(`SELECT * FROM quant_plans ${where} ${orderBy} LIMIT ?`)
       .all(...params, limit)
@@ -726,9 +752,12 @@ export class TradePlanManager {
     const strategyVersion = String(input.strategyVersion || 'v1').trim()
     const thesis = String(input.thesis || '').trim()
     check(strategyId && thesis, '开仓计划必须传入 strategyId 与入场/失效依据 thesis')
-    // IV-4 (Aligned A3): No human approval gate in active.json, but when a workspace with strategies/ is bound,
-    // require the referenced strategy version file to exist on disk so full 64-hex SHA-256 attribution is guaranteed.
-    const strategyHash = this.mirror.computeStrategyHash(strategyId, strategyVersion, true)
+    // IV-2 & Aligned A3: Live mode strictly requires a bound workspace + real versioned strategy file on disk (file:SHA256);
+    // Paper mode checks file existence when a strategies/ registry exists, while allowing unbound flexible testing.
+    const strategyHash = this.mirror.computeStrategyHash(strategyId, strategyVersion, {
+      strictIfRegistryExists: true,
+      requireRealFile: port.env === 'live',
+    })
     const memoryHash = this.mirror.computeMemoryHash()
     const modelId = meta.modelId || String(input.modelId || 'unknown')
     const sessionId = String(input.sessionId ?? meta.sessionId ?? '')
@@ -892,6 +921,56 @@ export class TradePlanManager {
         }
       }
 
+      // P0-8a: Bridge REST position propagation lag — if local plans hold filled exposure not yet reflected in snap.positions,
+      // include the unreflected net position delta in effectiveExistingPositions so back-to-back opens can NEVER pierce maxTotalExposureUsdt!
+      const effectiveExistingPositions = snap.positions.map((x) => ({ ...x }))
+      const localHeldByKey = new Map<string, { symbol: string; side: 'LONG' | 'SHORT'; qty: Decimal; refPrice: number; leverage: number }>()
+      for (const lp of localActivePlans) {
+        const netHeld = Decimal.max(0, new Decimal(lp.filledQty || '0').minus(lp.closedQty || '0'))
+        if (netHeld.lte(0)) continue
+        const key = `${lp.symbol}:${lp.side}`
+        const refPx =
+          lp.avgEntryPrice > 0
+            ? lp.avgEntryPrice
+            : lp.entryPrice && lp.entryPrice > 0
+              ? lp.entryPrice
+              : Number(lp.marketSnapshot?.markPrice || (lp.symbol === symbol ? quote.markPrice : 0))
+        const prev = localHeldByKey.get(key)
+        if (prev) {
+          prev.qty = prev.qty.plus(netHeld)
+        } else {
+          localHeldByKey.set(key, {
+            symbol: lp.symbol,
+            side: lp.side,
+            qty: netHeld,
+            refPrice: refPx,
+            leverage: lp.leverage,
+          })
+        }
+      }
+      for (const loc of localHeldByKey.values()) {
+        const existingIdx = effectiveExistingPositions.findIndex((ep) => ep.symbol === loc.symbol && ep.side === loc.side)
+        if (existingIdx >= 0) {
+          const snapQty = new Decimal(effectiveExistingPositions[existingIdx].qty || '0').abs()
+          if (loc.qty.gt(snapQty)) {
+            effectiveExistingPositions[existingIdx] = {
+              ...effectiveExistingPositions[existingIdx],
+              qty: loc.qty.toFixed(),
+            }
+          }
+        } else if (loc.refPrice > 0) {
+          effectiveExistingPositions.push({
+            symbol: loc.symbol,
+            side: loc.side,
+            qty: loc.qty.toFixed(),
+            entryPrice: loc.refPrice,
+            markPrice: loc.symbol === symbol ? quote.markPrice : loc.refPrice,
+            unrealizedPnl: 0,
+            leverage: loc.leverage,
+          })
+        }
+      }
+
       let riskMetrics: ReturnType<RiskGuard['validateOpenPlan']>
       try {
         riskMetrics = this.risk.validateOpenPlan({
@@ -905,7 +984,7 @@ export class TradePlanManager {
           finalQty,
           leverage: desiredLev,
           quoteAgeMs,
-          existingPositions: snap.positions,
+          existingPositions: effectiveExistingPositions,
           openEntryOrders,
           dailyNetPnlUsdt: snap.dailyNetPnlUsdt,
           now,
@@ -979,6 +1058,9 @@ export class TradePlanManager {
         tpCoveredQty: '0',
         closeClientId: '',
         closeOrderId: '',
+        closeFilledQty: '0',
+        closeFeeUsdt: 0,
+        reconcileMisses: 0,
         unfilledTimeoutSec: timeoutSec,
         expiresAt: entryType === 'LIMIT' ? now + timeoutSec * 1000 : null,
         wakeOnFill: input.wakeOnFill !== false,
@@ -1080,15 +1162,75 @@ export class TradePlanManager {
     })
   }
 
-  private async applyEntryAckOrEvent(planId: string, order: UmOrder, port: UmExecutionPort): Promise<boolean> {
+  /**
+   * Verified order cancellation helper:
+   * - Calls cancelOrder; on definite -2011 ("Unknown order"), queries order to confirm it is no longer open;
+   * - Returns `{ ok, order, error }` where `ok === true` ONLY when exchange confirms the order does not exist or is not NEW/PARTIALLY_FILLED.
+   */
+  private async cancelOrderVerified(
+    port: UmExecutionPort,
+    req: { symbol: string; clientOrderId?: string; orderId?: string; isAlgo?: boolean },
+  ): Promise<{ ok: boolean; order: UmOrder | null; error?: string }> {
+    if (!req.clientOrderId && !req.orderId) return { ok: true, order: null }
+    try {
+      const ord = await port.cancelOrder(req)
+      const st = String(ord?.status || '').toUpperCase()
+      if (['NEW', 'PARTIALLY_FILLED'].includes(st)) {
+        return { ok: false, order: ord, error: `撤单后状态仍为 ${st}` }
+      }
+      return { ok: true, order: ord }
+    } catch (err) {
+      try {
+        const queried = await port.queryOrder(req)
+        if (!queried) {
+          if (err instanceof ExchangeError && err.definite) return { ok: true, order: null }
+          return { ok: false, order: null, error: sanitizeMessage(String(err)) }
+        }
+        const st = String(queried.status || '').toUpperCase()
+        if (!['NEW', 'PARTIALLY_FILLED'].includes(st)) {
+          return { ok: true, order: queried }
+        }
+        return { ok: false, order: queried, error: `订单仍处于 ${st}` }
+      } catch (qErr) {
+        return { ok: false, order: null, error: sanitizeMessage(String(err || qErr)) }
+      }
+    }
+  }
+
+  private async applyEntryAckOrEvent(
+    planId: string,
+    order: UmOrder,
+    port: UmExecutionPort,
+    opts?: { allowReviveFromTerminal?: boolean },
+  ): Promise<boolean> {
     let shouldProtect = false
     let fillIncreased = false
+    let criticalReviveAlert: string | undefined
     await this.withPlanLock(planId, async () => {
       const p = this.getPlan(planId)
-      if (!p || TERMINAL_PLAN_STATES.has(p.status)) return
-      if (order.orderId) p.entryOrderId = order.orderId
+      if (!p) return
       const execQty = new Decimal(order.executedQty || '0')
       const prevQty = new Decimal(p.filledQty || '0')
+
+      if (TERMINAL_PLAN_STATES.has(p.status)) {
+        // P0-7 (Aligned A2): If a plan was previously marked REJECTED/CANCELED after an ambiguous timeout,
+        // and a late exchange execution arrives showing real filled position, AUTO-REVIVE the plan & attach stop-loss!
+        if (opts?.allowReviveFromTerminal && (p.status === 'REJECTED' || p.status === 'CANCELED') && execQty.gt(prevQty)) {
+          const prevTerm = p.status
+          p.status = 'PROTECTING'
+          p.closedAt = null
+          p.closedDay = ''
+          p.closeReason = ''
+          p.reconcileMisses = 0
+          criticalReviveAlert = `[迟到成交保护复活] ${p.symbol} 原已结束计划 (${prevTerm}) 收到交易所真实成交 ${execQty.toFixed()}，已自动复活计划并立即挂设止损 ${p.stopLossPrice}`
+          p.lastError = criticalReviveAlert
+        } else {
+          return
+        }
+      }
+
+      if (order.orderId) p.entryOrderId = order.orderId
+      p.reconcileMisses = 0
       if (execQty.gt(prevQty)) {
         fillIncreased = true
         p.filledQty = execQty.toFixed()
@@ -1119,7 +1261,7 @@ export class TradePlanManager {
     })
 
     if (shouldProtect) {
-      await this.ensureProtection(planId, port)
+      await this.ensureProtection(planId, port, criticalReviveAlert ? { criticalAlert: criticalReviveAlert } : undefined)
     }
     return fillIncreased
   }
@@ -1134,7 +1276,7 @@ export class TradePlanManager {
     )
   }
 
-  private async ensureProtection(planId: string, port: UmExecutionPort) {
+  private async ensureProtection(planId: string, port: UmExecutionPort, opts?: { criticalAlert?: string }) {
     let triggerEmergency = false
     await this.withPlanLock(planId, async () => {
       const p = this.getPlan(planId)
@@ -1212,6 +1354,7 @@ export class TradePlanManager {
                 .catch(() => {})
             }
           } catch (tpErr) {
+            this.handleMcpExtraVerification(tpErr, p.env, p.accountKey, p.sessionId, p.symbol, p.planId)
             p.lastError = '止盈单设置告警（止损已生效）· ' + sanitizeMessage(String(tpErr))
           }
         }
@@ -1220,7 +1363,29 @@ export class TradePlanManager {
         if (!needsTp) p.lastError = ''
         this.savePlan(p)
 
-        if (p.wakeOnFill) {
+        if (opts?.criticalAlert) {
+          this.onAlert?.(opts.criticalAlert)
+          this.onWakeNotice?.({
+            env: p.env,
+            accountKey: p.accountKey,
+            sessionId: p.sessionId,
+            priority: 'CRITICAL',
+            summary: opts.criticalAlert,
+            detail: {
+              event: 'PLAN_PROTECTION_REATTACHED',
+              planId: p.planId,
+              symbol: p.symbol,
+              side: p.side,
+              filledQty: p.filledQty,
+              closedQty: p.closedQty,
+              stopLossPrice: p.stopLossPrice,
+              slCoveredQty: p.slCoveredQty,
+              tpCoveredQty: p.tpCoveredQty,
+              strategyId: p.strategyId,
+              strategyVersion: p.strategyVersion,
+            },
+          })
+        } else if (p.wakeOnFill) {
           this.onWakeNotice?.({
             env: p.env,
             accountKey: p.accountKey,
@@ -1245,6 +1410,8 @@ export class TradePlanManager {
           })
         }
       } catch (slErr) {
+        // P0-8c: If placing protection hits MCP -32042 extra verification, immediately freeze autonomous new entries!
+        this.handleMcpExtraVerification(slErr, p.env, p.accountKey, p.sessionId, p.symbol, p.planId)
         const errMsg = sanitizeMessage(String((slErr as Error).message || slErr))
         p.status = 'EMERGENCY_CLOSING'
         p.lastError = '止损单挂设失败，触发本地紧急市价平仓兜底 · ' + errMsg
@@ -1268,16 +1435,78 @@ export class TradePlanManager {
     await this.withPlanLock(planId, async () => {
       const p = this.getPlan(planId)
       if (!p || p.status !== 'EMERGENCY_CLOSING') return
-      const openExposure = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
 
+      let entryCancelPending = false
       if (new Decimal(p.filledQty).lt(p.targetQty)) {
-        await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.entryClientId, orderId: p.entryOrderId, isAlgo: false }).catch(() => {})
+        const entryRes = await this.cancelOrderVerified(port, {
+          symbol: p.symbol,
+          clientOrderId: p.entryClientId,
+          orderId: p.entryOrderId || undefined,
+          isAlgo: false,
+        })
+        if (entryRes.order) {
+          const latestExec = new Decimal(entryRes.order.executedQty || '0')
+          if (latestExec.gt(p.filledQty)) {
+            p.filledQty = latestExec.toFixed()
+            if (Number(entryRes.order.avgPrice) > 0) p.avgEntryPrice = Number(entryRes.order.avgPrice)
+            else if (p.entryPrice) p.avgEntryPrice = p.entryPrice
+          }
+        }
+        if (!entryRes.ok) {
+          entryCancelPending = true
+        } else if (new Decimal(p.filledQty).lt(p.targetQty)) {
+          p.targetQty = p.filledQty
+        }
       }
 
+      // Cancel any pre-existing working LIMIT close order before sending emergency market flatten!
+      if (p.closeClientId) {
+        const prevCloseRes = await this.cancelOrderVerified(port, {
+          symbol: p.symbol,
+          clientOrderId: p.closeClientId,
+          orderId: p.closeOrderId || undefined,
+          isAlgo: false,
+        })
+        if (prevCloseRes.order) {
+          const prevFilled = new Decimal(p.closeFilledQty || '0')
+          const curOpen = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
+          const inc = Decimal.min(curOpen, Decimal.max(0, new Decimal(prevCloseRes.order.executedQty || '0').minus(prevFilled)))
+          if (inc.gt(0)) {
+            const px = Number(prevCloseRes.order.avgPrice) > 0 ? Number(prevCloseRes.order.avgPrice) : Number(prevCloseRes.order.price) || p.stopLossPrice
+            p.closeFilledQty = prevFilled.plus(inc).toFixed()
+            this.finalizeClosedPlan(p, inc, px, 'ACTIVE_CLOSE_FILLED', 0, undefined, true)
+          }
+        }
+        if (prevCloseRes.ok) {
+          p.closeClientId = ''
+          p.closeOrderId = ''
+          p.closeFilledQty = '0'
+          p.closeFeeUsdt = 0
+        }
+      }
+
+      const openExposure = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
+
       if (openExposure.lte(0)) {
+        if (entryCancelPending) {
+          p.status = 'EMERGENCY_CLOSING'
+          p.lastError = p.lastError.split(' | 剩余入场挂单撤单待确认')[0] + ' | 剩余入场挂单撤单待确认，等待下一轮重试'
+          this.savePlan(p)
+          return
+        }
         if (p.slClientId) await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.slClientId, orderId: p.slOrderId, isAlgo: true }).catch(() => {})
         if (p.tpClientId) await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.tpClientId, orderId: p.tpOrderId, isAlgo: true }).catch(() => {})
-        this.finalizeClosedPlan(p, new Decimal(0), p.stopLossPrice, 'EMERGENCY_STOP_FALLBACK')
+        if (new Decimal(p.filledQty).gt(0)) {
+          this.finalizeClosedPlan(p, new Decimal(0), p.stopLossPrice, 'EMERGENCY_STOP_FALLBACK')
+        } else {
+          const now = Date.now()
+          p.status = 'CANCELED'
+          p.closeReason = 'EMERGENCY_CANCELED_UNFILLED'
+          p.closedDay = utc8DayKey(now)
+          p.closedAt = now
+          this.savePlan(p)
+          this.mirror.appendJsonl('trades.jsonl', p)
+        }
         return
       }
 
@@ -1289,6 +1518,11 @@ export class TradePlanManager {
           const pos = snap.positions.find((x) => x.symbol === p.symbol && x.side === p.side)
           const heldQty = pos ? new Decimal(pos.qty) : new Decimal(0)
           if (heldQty.lte(0)) {
+            if (entryCancelPending) {
+              p.status = 'EMERGENCY_CLOSING'
+              this.savePlan(p)
+              return
+            }
             if (p.slClientId) await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.slClientId, orderId: p.slOrderId, isAlgo: true }).catch(() => {})
             if (p.tpClientId) await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.tpClientId, orderId: p.tpOrderId, isAlgo: true }).catch(() => {})
             const q = await port.getMarketQuote(p.symbol).catch(() => null)
@@ -1326,13 +1560,15 @@ export class TradePlanManager {
         const actualClosed = Decimal.min(openExposure, Decimal.max(0, new Decimal(emgOrder.executedQty || '0')))
         const emgFee = Number(emgOrder.feeUsdt || 0)
         const exitPx = Number(emgOrder.avgPrice) > 0 ? Number(emgOrder.avgPrice) : p.stopLossPrice
+        p.closeFilledQty = actualClosed.toFixed()
+        p.closeFeeUsdt = emgFee
 
         if (actualClosed.gt(0)) {
-          this.finalizeClosedPlan(p, actualClosed, exitPx, 'EMERGENCY_STOP_FALLBACK', emgFee)
+          this.finalizeClosedPlan(p, actualClosed, exitPx, 'EMERGENCY_STOP_FALLBACK', emgFee, undefined, entryCancelPending)
         }
 
         const remainingAfter = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
-        if (remainingAfter.lte(0)) {
+        if (remainingAfter.lte(0) && !entryCancelPending) {
           if (p.slClientId) await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.slClientId, orderId: p.slOrderId, isAlgo: true }).catch(() => {})
           if (p.tpClientId) await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.tpClientId, orderId: p.tpOrderId, isAlgo: true }).catch(() => {})
           this.onWakeNotice?.({
@@ -1347,10 +1583,11 @@ export class TradePlanManager {
           p.status = 'EMERGENCY_CLOSING'
           p.lastError =
             p.lastError.split(' | 紧急平仓未满额')[0] +
-            ` | 紧急平仓未满额（已平 ${actualClosed.toFixed()}，剩余 ${remainingAfter.toFixed()}，状态 ${emgOrder.status}），等待重试`
+            ` | 紧急平仓未满额（已平 ${actualClosed.toFixed()}，剩余 ${remainingAfter.toFixed()}，状态 ${emgOrder.status}${entryCancelPending ? '，入场余单待撤' : ''}），等待重试`
           this.savePlan(p)
         }
       } catch (closeErr) {
+        this.handleMcpExtraVerification(closeErr, p.env, p.accountKey, p.sessionId, p.symbol, p.planId)
         p.lastError = p.lastError.split(' | 紧急平仓重试中')[0] + ' | 紧急平仓重试中 · ' + sanitizeMessage(String(closeErr))
         this.savePlan(p)
       }
@@ -1364,6 +1601,7 @@ export class TradePlanManager {
     reason: string,
     feeAdd = 0,
     explicitPnl?: number,
+    deferTerminalClose = false,
   ) {
     const prevClosed = new Decimal(p.closedQty || '0')
     const nextClosed = prevClosed.plus(closedDelta)
@@ -1382,7 +1620,7 @@ export class TradePlanManager {
       p.maeUsdt = Math.min(p.maeUsdt, segPnl)
     }
     p.feeUsdt = Number((p.feeUsdt + feeAdd).toFixed(6))
-    if (nextClosed.gte(p.filledQty) && new Decimal(p.filledQty).gt(0)) {
+    if (!deferTerminalClose && nextClosed.gte(p.filledQty) && new Decimal(p.filledQty).gt(0)) {
       const now = Date.now()
       p.status = 'CLOSED'
       p.closeReason = reason
@@ -1396,28 +1634,35 @@ export class TradePlanManager {
   }
 
   async handleOrderEvent(ev: UmOrderEvent): Promise<void> {
+    // P0-5: Strictly require non-empty symbol AND at least one non-empty clientOrderId/orderId;
+    // NEVER allow empty string '' to match empty tp_client_id / close_client_id or cross-contaminate across symbols!
+    const sym = String(ev.symbol || '').trim().toUpperCase()
+    const cid = String(ev.clientOrderId || '').trim()
+    const oid = String(ev.orderId || '').trim()
+    if (!sym || (!cid && !oid)) return
+
     const row = this.store.db
       .prepare(
         `SELECT plan_id FROM quant_plans
-         WHERE env=? AND account_key=?
-           AND (entry_client_id=? OR sl_client_id=? OR tp_client_id=? OR close_client_id=?
-                OR (entry_order_id != '' AND entry_order_id=?)
-                OR (sl_order_id != '' AND sl_order_id=?)
-                OR (tp_order_id != '' AND tp_order_id=?)
-                OR (close_order_id != '' AND close_order_id=?))
-         LIMIT 1`,
+         WHERE env=? AND account_key=? AND symbol=?
+           AND ((? != '' AND (entry_client_id=? OR sl_client_id=? OR tp_client_id=? OR close_client_id=?))
+                OR (? != '' AND (entry_order_id=? OR sl_order_id=? OR tp_order_id=? OR close_order_id=?)))
+         ORDER BY created_at DESC LIMIT 1`,
       )
       .get(
         ev.env,
         ev.accountKey,
-        ev.clientOrderId,
-        ev.clientOrderId,
-        ev.clientOrderId,
-        ev.clientOrderId,
-        ev.orderId,
-        ev.orderId,
-        ev.orderId,
-        ev.orderId,
+        sym,
+        cid,
+        cid,
+        cid,
+        cid,
+        cid,
+        oid,
+        oid,
+        oid,
+        oid,
+        oid,
       ) as { plan_id?: string } | undefined
 
     if (!row?.plan_id) return
@@ -1430,9 +1675,36 @@ export class TradePlanManager {
     }
 
     const p0 = this.getPlan(planId)
-    if (!p0 || TERMINAL_PLAN_STATES.has(p0.status)) return
+    if (!p0) return
 
-    const isEntry = ev.clientOrderId === p0.entryClientId || (ev.orderId !== '' && ev.orderId === p0.entryOrderId)
+    const isEntry =
+      (cid !== '' && cid === p0.entryClientId) || (oid !== '' && p0.entryOrderId !== '' && oid === p0.entryOrderId)
+    const isCloseOrder =
+      (cid !== '' && p0.closeClientId !== '' && cid === p0.closeClientId) ||
+      (oid !== '' && p0.closeOrderId !== '' && oid === p0.closeOrderId)
+
+    if (TERMINAL_PLAN_STATES.has(p0.status)) {
+      // P1-2: Late live WebSocket ORDER_TRADE_UPDATE carrying commission fee after synchronous closePlan marked CLOSED!
+      if (isCloseOrder && p0.status === 'CLOSED' && Number(ev.feeUsdt) > 0) {
+        await this.withPlanLock(planId, async () => {
+          const cur = this.getPlan(planId)
+          if (cur && cur.status === 'CLOSED' && cur.closeFeeUsdt === 0) {
+            const feeDelta = Number(ev.feeUsdt)
+            cur.closeFeeUsdt = Number(feeDelta.toFixed(6))
+            cur.feeUsdt = Number((cur.feeUsdt + feeDelta).toFixed(6))
+            this.savePlan(cur)
+          }
+        })
+        return
+      }
+      // P0-7 (Aligned A2): Late entry fill arriving after REJECTED/CANCELED MUST revive the plan & attach stop-loss!
+      const canReviveEntry =
+        isEntry &&
+        (p0.status === 'REJECTED' || p0.status === 'CANCELED') &&
+        new Decimal(ev.executedQty || '0').gt(p0.filledQty || '0')
+      if (!canReviveEntry) return
+    }
+
     if (isEntry) {
       if (Number(ev.feeUsdt) > 0) {
         await this.withPlanLock(planId, async () => {
@@ -1451,9 +1723,9 @@ export class TradePlanManager {
       await this.applyEntryAckOrEvent(
         planId,
         {
-          symbol: ev.symbol,
-          orderId: ev.orderId,
-          clientOrderId: ev.clientOrderId,
+          symbol: sym,
+          orderId: oid,
+          clientOrderId: cid,
           isAlgo: ev.isAlgo,
           side: ev.side,
           positionSide: ev.positionSide,
@@ -1468,13 +1740,10 @@ export class TradePlanManager {
           updateTime: ev.eventTime,
         },
         port,
+        { allowReviveFromTerminal: true },
       )
       return
     }
-
-    const isCloseOrder =
-      (p0.closeClientId !== '' && ev.clientOrderId === p0.closeClientId) ||
-      (p0.closeOrderId !== '' && ev.orderId !== '' && ev.orderId === p0.closeOrderId)
 
     if (isCloseOrder && (ev.status === 'FILLED' || ev.status === 'PARTIALLY_FILLED')) {
       let needResizeProtection = false
@@ -1484,9 +1753,15 @@ export class TradePlanManager {
         this.syncExcursionFromOrderOrSnap(p, ev, null)
         const openExp = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
         if (openExp.lte(0)) return
-        const execTotal = new Decimal(ev.executedQty || '0')
-        const delta = Decimal.min(openExp, execTotal)
+        // P0-1: Binance o.z (ev.executedQty) is CUMULATIVE for that close order! Compute incremental delta = execTotal - closeFilledQty!
+        const prevCloseFilled = new Decimal(p.closeFilledQty || '0')
+        const execTotal = Decimal.max(0, new Decimal(ev.executedQty || '0'))
+        const rawDelta = Decimal.max(0, execTotal.minus(prevCloseFilled))
+        const delta = Decimal.min(openExp, rawDelta)
         if (delta.lte(0)) return
+        p.closeFilledQty = prevCloseFilled.plus(delta).toFixed()
+        const feeAdd = Number(ev.feeUsdt || 0)
+        p.closeFeeUsdt = Number((p.closeFeeUsdt + feeAdd).toFixed(6))
         const fillPx = Number(ev.avgPrice) > 0 ? Number(ev.avgPrice) : Number(ev.price) || p.avgEntryPrice
         const explicitPnl = Number(ev.realizedPnl)
         this.finalizeClosedPlan(
@@ -1494,35 +1769,98 @@ export class TradePlanManager {
           delta,
           fillPx,
           'ACTIVE_CLOSE_FILLED',
-          Number(ev.feeUsdt || 0),
+          feeAdd,
           explicitPnl !== 0 ? explicitPnl : undefined,
         )
         const rem = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
         if (rem.lte(0)) {
           if (p.slClientId) await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.slClientId, orderId: p.slOrderId, isAlgo: true }).catch(() => {})
           if (p.tpClientId) await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.tpClientId, orderId: p.tpOrderId, isAlgo: true }).catch(() => {})
-        } else if (ev.status === 'FILLED') {
-          p.status = 'PROTECTING'
-          this.savePlan(p)
-          needResizeProtection = true
+        } else {
+          const slOutOfSync = !p.slOrderId || !new Decimal(p.slCoveredQty || '0').eq(rem)
+          const tpOutOfSync = p.takeProfitPrice != null && (!p.tpOrderId || !new Decimal(p.tpCoveredQty || '0').eq(rem))
+          if (slOutOfSync || tpOutOfSync) {
+            p.status = 'PROTECTING'
+            this.savePlan(p)
+            needResizeProtection = true
+          }
         }
       })
       if (needResizeProtection) await this.ensureProtection(planId, port)
       return
     }
 
-    const isSl = ev.clientOrderId === p0.slClientId || (ev.orderId !== '' && ev.orderId === p0.slOrderId)
-    const isTp = ev.clientOrderId === p0.tpClientId || (ev.orderId !== '' && ev.orderId === p0.tpOrderId)
+    const isSl =
+      (cid !== '' && p0.slClientId !== '' && cid === p0.slClientId) ||
+      (oid !== '' && p0.slOrderId !== '' && oid === p0.slOrderId)
+    const isTp =
+      (cid !== '' && p0.tpClientId !== '' && cid === p0.tpClientId) ||
+      (oid !== '' && p0.tpOrderId !== '' && oid === p0.tpOrderId)
+
+    // P0-6: Binance Algo conditional orders emit FINISHED as terminal status (which can mean filled OR child canceled/partial)!
+    // Reconcile immediately against real exchange position so remaining exposure immediately gets a fresh STOP_MARKET!
+    if ((isSl || isTp) && ev.status === 'FINISHED') {
+      await this.reconcileSinglePlan(planId, port)
+      return
+    }
 
     if ((isSl || isTp) && ev.status === 'FILLED') {
       let needResizeRemaining = false
+      let needEmergencyCleanup = false
       await this.withPlanLock(planId, async () => {
         const p = this.getPlan(planId)
         if (!p || TERMINAL_PLAN_STATES.has(p.status)) return
         this.syncExcursionFromOrderOrSnap(p, ev, null)
+
+        // P0-2: Verify cancellation of any remaining unfilled entry order (do NOT silently swallow failure!)
+        let entryCancelFailed = false
         if (new Decimal(p.filledQty).lt(p.targetQty)) {
-          await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.entryClientId, orderId: p.entryOrderId, isAlgo: false }).catch(() => {})
+          const entryRes = await this.cancelOrderVerified(port, {
+            symbol: p.symbol,
+            clientOrderId: p.entryClientId,
+            orderId: p.entryOrderId || undefined,
+            isAlgo: false,
+          })
+          if (entryRes.order) {
+            const latestExec = new Decimal(entryRes.order.executedQty || '0')
+            if (latestExec.gt(p.filledQty)) {
+              p.filledQty = latestExec.toFixed()
+              if (Number(entryRes.order.avgPrice) > 0) p.avgEntryPrice = Number(entryRes.order.avgPrice)
+            }
+          }
+          if (!entryRes.ok) {
+            entryCancelFailed = true
+          } else {
+            p.targetQty = p.filledQty
+          }
         }
+
+        // P0-4: ALWAYS cancel any working LIMIT active-close order (p.closeClientId) when SL/TP triggers!
+        if (p.closeClientId) {
+          const closeRes = await this.cancelOrderVerified(port, {
+            symbol: p.symbol,
+            clientOrderId: p.closeClientId,
+            orderId: p.closeOrderId || undefined,
+            isAlgo: false,
+          })
+          if (closeRes.order) {
+            const prevFilled = new Decimal(p.closeFilledQty || '0')
+            const curOpen = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
+            const inc = Decimal.min(curOpen, Decimal.max(0, new Decimal(closeRes.order.executedQty || '0').minus(prevFilled)))
+            if (inc.gt(0)) {
+              const px = Number(closeRes.order.avgPrice) > 0 ? Number(closeRes.order.avgPrice) : Number(closeRes.order.price) || p.avgEntryPrice
+              p.closeFilledQty = prevFilled.plus(inc).toFixed()
+              this.finalizeClosedPlan(p, inc, px, 'ACTIVE_CLOSE_FILLED', 0, undefined, true)
+            }
+          }
+          if (closeRes.ok) {
+            p.closeClientId = ''
+            p.closeOrderId = ''
+            p.closeFilledQty = '0'
+            p.closeFeeUsdt = 0
+          }
+        }
+
         const openExp = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
         const execQty = Decimal.min(
           openExp,
@@ -1544,9 +1882,22 @@ export class TradePlanManager {
           isSl ? 'STOP_LOSS_FILLED' : 'TAKE_PROFIT_FILLED',
           Number(ev.feeUsdt || 0),
           explicitPnl !== 0 ? explicitPnl : undefined,
+          entryCancelFailed,
         )
         const remAfter = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
-        if (remAfter.lte(0)) {
+        if (entryCancelFailed) {
+          if (isSl) {
+            p.slOrderId = ''
+            p.slCoveredQty = '0'
+          } else {
+            p.tpOrderId = ''
+            p.tpCoveredQty = '0'
+          }
+          p.status = 'EMERGENCY_CLOSING'
+          p.lastError = '止损/止盈成交后撤销剩余入场挂单失败，已转入紧急清理重试'
+          this.savePlan(p)
+          needEmergencyCleanup = true
+        } else if (remAfter.lte(0)) {
           if (isSl && p.tpClientId) {
             await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.tpClientId, orderId: p.tpOrderId, isAlgo: true }).catch(() => {})
           }
@@ -1586,41 +1937,41 @@ export class TradePlanManager {
           needResizeRemaining = true
         }
       })
-      if (needResizeRemaining) await this.ensureProtection(planId, port)
+      if (needEmergencyCleanup) await this.retryEmergencyClose(planId, port, false)
+      else if (needResizeRemaining) await this.ensureProtection(planId, port)
       return
     }
 
-    // P0-9: Active SL or TP externally CANCELED / EXPIRED / REJECTED -> immediately reconcile & re-attach protection!
+    // P0-9 & P0-6: Active SL or TP externally CANCELED / EXPIRED / REJECTED -> immediately reconcile, re-attach & emit CRITICAL alert!
     if ((isSl || isTp) && INVALID_PROTECTION_STATES.has(ev.status)) {
-      let invalidatedActiveProtection = false
+      let invalidatedLabel = ''
       await this.withPlanLock(planId, async () => {
         const p = this.getPlan(planId)
         if (!p || TERMINAL_PLAN_STATES.has(p.status) || p.status === 'EMERGENCY_CLOSING') return
         const openExp = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
         if (openExp.lte(0)) return
         const matchesCurrentSl =
-          (ev.clientOrderId !== '' && ev.clientOrderId === p.slClientId) ||
-          (ev.orderId !== '' && ev.orderId === p.slOrderId)
+          (cid !== '' && cid === p.slClientId) || (oid !== '' && oid === p.slOrderId)
         const matchesCurrentTp =
-          (ev.clientOrderId !== '' && ev.clientOrderId === p.tpClientId) ||
-          (ev.orderId !== '' && ev.orderId === p.tpOrderId)
+          (cid !== '' && cid === p.tpClientId) || (oid !== '' && oid === p.tpOrderId)
         if (!matchesCurrentSl && !matchesCurrentTp) return
 
         if (matchesCurrentSl) {
           p.slOrderId = ''
           p.slCoveredQty = '0'
+          invalidatedLabel = '止损单'
         }
         if (matchesCurrentTp) {
           p.tpOrderId = ''
           p.tpCoveredQty = '0'
+          if (!invalidatedLabel) invalidatedLabel = '止盈单'
         }
         p.status = 'PROTECTING'
-        p.lastError = `${matchesCurrentSl ? '止损单' : '止盈单'}出现 ${ev.status}，正在自动核查持仓并补挂保护单`
+        p.lastError = `${invalidatedLabel}出现 ${ev.status}，正在自动核查持仓并补挂保护单`
         this.savePlan(p)
-        invalidatedActiveProtection = true
       })
-      if (invalidatedActiveProtection) {
-        await this.reconcileSinglePlan(planId, port)
+      if (invalidatedLabel) {
+        await this.reconcileSinglePlan(planId, port, `[风控告警] ${sym} 原${invalidatedLabel}被外部撤销或失效 (${ev.status})，已自动补挂保护单`)
       }
     }
   }
@@ -1639,7 +1990,8 @@ export class TradePlanManager {
         const p = this.getPlan(planId)
         check(p && !TERMINAL_PLAN_STATES.has(p.status), '交易计划已结束，无法修改保护单')
 
-        const [quote, snap] = await Promise.all([port.getMarketQuote(p.symbol), port.getAccountSnapshot(p.symbol)])
+        // P0-8b: Fetch WHOLE-account snapshot (no symbol filter!) so floating losses on other symbols are included in dailyNetPnlUsdt!
+        const [quote, snap] = await Promise.all([port.getMarketQuote(p.symbol), port.getAccountSnapshot()])
         this.syncExcursionFromOrderOrSnap(p, null, snap)
         const newSl = input.stopLossPrice != null ? Number(roundToStep(Number(input.stopLossPrice), quote.tickSize, 'nearest')) : undefined
         const newTp = input.takeProfitPrice != null ? Number(roundToStep(Number(input.takeProfitPrice), quote.tickSize, 'nearest')) : undefined
@@ -1668,16 +2020,22 @@ export class TradePlanManager {
             const oldSlCid = p.slClientId
             const oldSlId = p.slOrderId
             const nextSlCid = makeClientId('dshSL')
-            const slOrder = await port.placeProtectionOrder({
-              symbol: p.symbol,
-              side: exitSide,
-              positionSide: posSide,
-              hedgeMode: p.hedgeMode,
-              type: 'STOP_MARKET',
-              triggerPrice: String(newSl),
-              quantity: openExposure.toFixed(),
-              clientAlgoId: nextSlCid,
-            })
+            let slOrder: UmOrder
+            try {
+              slOrder = await port.placeProtectionOrder({
+                symbol: p.symbol,
+                side: exitSide,
+                positionSide: posSide,
+                hedgeMode: p.hedgeMode,
+                type: 'STOP_MARKET',
+                triggerPrice: String(newSl),
+                quantity: openExposure.toFixed(),
+                clientAlgoId: nextSlCid,
+              })
+            } catch (slErr) {
+              this.handleMcpExtraVerification(slErr, p.env, p.accountKey, p.sessionId, p.symbol, p.planId)
+              throw slErr
+            }
             this.assertValidProtectionAck(slOrder, '新止损单')
             p.slClientId = slOrder.clientOrderId || nextSlCid
             p.slOrderId = slOrder.orderId
@@ -1700,16 +2058,22 @@ export class TradePlanManager {
             const oldTpCid = p.tpClientId
             const oldTpId = p.tpOrderId
             const nextTpCid = makeClientId('dshTP')
-            const tpOrder = await port.placeProtectionOrder({
-              symbol: p.symbol,
-              side: exitSide,
-              positionSide: posSide,
-              hedgeMode: p.hedgeMode,
-              type: 'TAKE_PROFIT_MARKET',
-              triggerPrice: String(newTp),
-              quantity: openExposure.toFixed(),
-              clientAlgoId: nextTpCid,
-            })
+            let tpOrder: UmOrder
+            try {
+              tpOrder = await port.placeProtectionOrder({
+                symbol: p.symbol,
+                side: exitSide,
+                positionSide: posSide,
+                hedgeMode: p.hedgeMode,
+                type: 'TAKE_PROFIT_MARKET',
+                triggerPrice: String(newTp),
+                quantity: openExposure.toFixed(),
+                clientAlgoId: nextTpCid,
+              })
+            } catch (tpErr) {
+              this.handleMcpExtraVerification(tpErr, p.env, p.accountKey, p.sessionId, p.symbol, p.planId)
+              throw tpErr
+            }
             this.assertValidProtectionAck(tpOrder, '新止盈单')
             p.tpClientId = tpOrder.clientOrderId || nextTpCid
             p.tpOrderId = tpOrder.orderId
@@ -1880,8 +2244,38 @@ export class TradePlanManager {
         }
       }
 
+      // Cancel any pre-existing working LIMIT close order before placing a replacement close order!
+      if (p.closeClientId) {
+        const prevClose = await this.cancelOrderVerified(port, {
+          symbol: p.symbol,
+          clientOrderId: p.closeClientId,
+          orderId: p.closeOrderId || undefined,
+          isAlgo: false,
+        })
+        if (prevClose.order) {
+          const prevFilled = new Decimal(p.closeFilledQty || '0')
+          const curOpen = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
+          const inc = Decimal.min(curOpen, Decimal.max(0, new Decimal(prevClose.order.executedQty || '0').minus(prevFilled)))
+          if (inc.gt(0)) {
+            const px = Number(prevClose.order.avgPrice) > 0 ? Number(prevClose.order.avgPrice) : Number(prevClose.order.price) || p.avgEntryPrice
+            p.closeFilledQty = prevFilled.plus(inc).toFixed()
+            this.finalizeClosedPlan(p, inc, px, 'ACTIVE_CLOSE_FILLED', 0)
+          }
+        }
+        check(prevClose.ok, `撤销上一笔在途限价平仓单失败 (${prevClose.error || 'UNKNOWN'})，已拒绝重复挂平仓单`)
+        p.closeClientId = ''
+        p.closeOrderId = ''
+        p.closeFilledQty = '0'
+        p.closeFeeUsdt = 0
+      }
+
       const openExposure = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
       if (openExposure.lte(0)) {
+        if (new Decimal(p.filledQty).gt(0)) {
+          if (p.slClientId) await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.slClientId, orderId: p.slOrderId, isAlgo: true }).catch(() => {})
+          if (p.tpClientId) await port.cancelOrder({ symbol: p.symbol, clientOrderId: p.tpClientId, orderId: p.tpOrderId, isAlgo: true }).catch(() => {})
+          return
+        }
         const now = Date.now()
         p.status = 'CANCELED'
         p.closeReason = 'CLOSED_BEFORE_FILL'
@@ -1908,23 +2302,38 @@ export class TradePlanManager {
       const exitSide: 'BUY' | 'SELL' = p.side === 'LONG' ? 'SELL' : 'BUY'
       const posSide = p.hedgeMode ? p.side : 'BOTH'
       const closeCid = makeClientId('dshCLS')
-      const closeOrder = await port.placeReduceOrder({
-        symbol: p.symbol,
-        side: exitSide,
-        positionSide: posSide,
-        hedgeMode: p.hedgeMode,
-        type: closeType,
-        price: formattedLimitPx,
-        quantity: openExposure.toFixed(),
-        clientOrderId: closeCid,
-      })
+      let closeOrder: UmOrder
+      try {
+        closeOrder = await port.placeReduceOrder({
+          symbol: p.symbol,
+          side: exitSide,
+          positionSide: posSide,
+          hedgeMode: p.hedgeMode,
+          type: closeType,
+          price: formattedLimitPx,
+          quantity: openExposure.toFixed(),
+          clientOrderId: closeCid,
+        })
+      } catch (closeErr) {
+        this.handleMcpExtraVerification(closeErr, p.env, p.accountKey, p.sessionId, p.symbol, p.planId)
+        // P0-2: Even if placeReduceOrder failed, if canceling entry order just discovered a partial fill without SL, attach SL right now!
+        if (!p.slOrderId || !new Decimal(p.slCoveredQty || '0').eq(openExposure)) {
+          p.targetQty = p.filledQty
+          p.status = 'PROTECTING'
+          this.savePlan(p)
+          await this.ensureProtection(planId, port)
+        }
+        throw closeErr
+      }
       p.closeClientId = closeOrder.clientOrderId || closeCid
       p.closeOrderId = closeOrder.orderId || ''
       this.syncExcursionFromOrderOrSnap(p, closeOrder, null)
 
-      // P0-1 & IV-2: Settle ONLY actual executedQty and record exit fee; NEVER drop SL on unclosed remainder!
+      // P0-1 & IV-2: Settle ONLY actual executedQty, track cumulative closeFilledQty, and NEVER drop SL on unclosed remainder!
       const actualClosed = Decimal.min(openExposure, Decimal.max(0, new Decimal(closeOrder.executedQty || '0')))
       const closeFee = Number(closeOrder.feeUsdt || 0)
+      p.closeFilledQty = actualClosed.toFixed()
+      p.closeFeeUsdt = closeFee
       if (actualClosed.gt(0)) {
         const exitPx =
           Number(closeOrder.avgPrice) > 0
@@ -1951,9 +2360,15 @@ export class TradePlanManager {
         }
       } else {
         p.targetQty = p.filledQty
-        if (actualClosed.gt(0)) {
+        // P0-2: Always verify SL/TP coverage against remainingAfter — even when actualClosed === 0 (e.g. LIMIT close not yet filled after entry cancel discovered partial fill)!
+        const slOutOfSync = !p.slOrderId || !new Decimal(p.slCoveredQty || '0').eq(remainingAfter)
+        const tpOutOfSync =
+          p.takeProfitPrice != null && (!p.tpOrderId || !new Decimal(p.tpCoveredQty || '0').eq(remainingAfter))
+        if (actualClosed.gt(0) || slOutOfSync || tpOutOfSync) {
           p.status = 'PROTECTING'
-          p.lastError = `平仓单仅部分成交 ${actualClosed.toFixed()}/${openExposure.toFixed()}，剩余仓位正在同步止损保护`
+          if (actualClosed.gt(0)) {
+            p.lastError = `平仓单仅部分成交 ${actualClosed.toFixed()}/${openExposure.toFixed()}，剩余仓位正在同步止损保护`
+          }
           this.savePlan(p)
           needResizeProtection = true
         } else {
@@ -1979,7 +2394,7 @@ export class TradePlanManager {
    * 3) Fetches a fresh post-entry account snapshot;
    * 4) Never cancels a newly attached SL in the same cycle an entry fill was just discovered!
    */
-  private async reconcileSinglePlan(planId: string, port: UmExecutionPort) {
+  private async reconcileSinglePlan(planId: string, port: UmExecutionPort, explicitCriticalAlert?: string) {
     const p = this.getPlan(planId)
     if (!p || TERMINAL_PLAN_STATES.has(p.status)) return
 
@@ -2006,17 +2421,25 @@ export class TradePlanManager {
     if (entryOrder) {
       justFilledInThisPass = await this.applyEntryAckOrEvent(planId, entryOrder, port)
     } else if (entryQuerySucceeded && p.status === 'RECONCILING' && new Decimal(p.filledQty).lte(0)) {
-      // Exchange definitively confirmed entry order does not exist (e.g. -32042 intercepted before upstream submission)
+      // P0-7: Distinguish MCP pre-send interception (-32042) from ambiguous network timeout!
+      // For ambiguous timeouts, require >= 2 consecutive not-found queries AND >= 15s grace before marking REJECTED
+      // (and even after REJECTED, handleOrderEvent auto-revives if a late fill arrives!).
       await this.withPlanLock(planId, async () => {
         const cur = this.getPlan(planId)
         if (cur && cur.status === 'RECONCILING' && new Decimal(cur.filledQty).lte(0)) {
           const now = Date.now()
-          cur.status = 'REJECTED'
-          cur.closeReason = 'ENTRY_ORDER_NOT_FOUND'
-          cur.closedDay = utc8DayKey(now)
-          cur.closedAt = now
-          this.savePlan(cur)
-          this.mirror.appendJsonl('trades.jsonl', cur)
+          cur.reconcileMisses = (cur.reconcileMisses || 0) + 1
+          const isPreSendMcpBlock = /-32042|额外验证/.test(cur.lastError)
+          if (isPreSendMcpBlock || (cur.reconcileMisses >= 2 && now - cur.createdAt >= RECONCILE_NOT_FOUND_GRACE_MS)) {
+            cur.status = 'REJECTED'
+            cur.closeReason = 'ENTRY_ORDER_NOT_FOUND'
+            cur.closedDay = utc8DayKey(now)
+            cur.closedAt = now
+            this.savePlan(cur)
+            this.mirror.appendJsonl('trades.jsonl', cur)
+          } else {
+            this.savePlan(cur)
+          }
         }
       })
       return
@@ -2032,28 +2455,78 @@ export class TradePlanManager {
     const openExp = Decimal.max(0, new Decimal(updated.filledQty).minus(updated.closedQty))
     if (openExp.lte(0)) return
 
-    const [slOrder, tpOrder] = await Promise.all([
+    // P0-3 & P1-2: Query SL, TP, AND active LIMIT closeOrder while strictly distinguishing RPC network errors from null!
+    const querySafe = async (req: { symbol: string; clientOrderId?: string; orderId?: string; isAlgo?: boolean }) => {
+      try {
+        const ord = await port.queryOrder(req)
+        return { ok: true, ord }
+      } catch {
+        return { ok: false, ord: null as UmOrder | null }
+      }
+    }
+
+    const [slRes, tpRes, closeRes] = await Promise.all([
       updated.slClientId
-        ? port
-            .queryOrder({
-              symbol: updated.symbol,
-              clientOrderId: updated.slClientId,
-              orderId: updated.slOrderId || undefined,
-              isAlgo: true,
-            })
-            .catch(() => null)
-        : Promise.resolve(null),
+        ? querySafe({
+            symbol: updated.symbol,
+            clientOrderId: updated.slClientId,
+            orderId: updated.slOrderId || undefined,
+            isAlgo: true,
+          })
+        : Promise.resolve({ ok: true, ord: null as UmOrder | null }),
       updated.tpClientId
-        ? port
-            .queryOrder({
-              symbol: updated.symbol,
-              clientOrderId: updated.tpClientId,
-              orderId: updated.tpOrderId || undefined,
-              isAlgo: true,
-            })
-            .catch(() => null)
-        : Promise.resolve(null),
+        ? querySafe({
+            symbol: updated.symbol,
+            clientOrderId: updated.tpClientId,
+            orderId: updated.tpOrderId || undefined,
+            isAlgo: true,
+          })
+        : Promise.resolve({ ok: true, ord: null as UmOrder | null }),
+      updated.closeClientId
+        ? querySafe({
+            symbol: updated.symbol,
+            clientOrderId: updated.closeClientId,
+            orderId: updated.closeOrderId || undefined,
+            isAlgo: false,
+          })
+        : Promise.resolve({ ok: true, ord: null as UmOrder | null }),
     ])
+
+    const slOrder = slRes.ord
+    const tpOrder = tpRes.ord
+    const closeOrder = closeRes.ord
+
+    // Reconcile offline LIMIT close fills if closeOrder filled or partially filled
+    if (
+      closeOrder &&
+      (closeOrder.status === 'FILLED' || closeOrder.status === 'PARTIALLY_FILLED') &&
+      new Decimal(closeOrder.executedQty || '0').gt(updated.closeFilledQty || '0')
+    ) {
+      await this.handleOrderEvent({
+        env: updated.env,
+        accountKey: updated.accountKey,
+        symbol: updated.symbol,
+        orderId: closeOrder.orderId,
+        clientOrderId: closeOrder.clientOrderId,
+        isAlgo: false,
+        side: closeOrder.side,
+        positionSide: closeOrder.positionSide,
+        orderType: closeOrder.type,
+        status: closeOrder.status as UmOrderEvent['status'],
+        origQty: closeOrder.origQty,
+        executedQty: closeOrder.executedQty,
+        avgPrice: closeOrder.avgPrice,
+        price: closeOrder.price,
+        stopPrice: '0',
+        reduceOnly: true,
+        realizedPnl: closeOrder.realizedPnl ?? '0',
+        feeUsdt: closeOrder.feeUsdt ?? '0',
+        eventTime: closeOrder.updateTime,
+        posMfeUsdt: closeOrder.posMfeUsdt,
+        posMaeUsdt: closeOrder.posMaeUsdt,
+      })
+      if (TERMINAL_PLAN_STATES.has(this.getPlan(planId)!.status)) return
+    }
 
     const filledProt = slOrder?.status === 'FILLED' ? slOrder : tpOrder?.status === 'FILLED' ? tpOrder : null
     if (filledProt) {
@@ -2095,31 +2568,110 @@ export class TradePlanManager {
     const curSnap = await port.getAccountSnapshot(updated.symbol).catch(() => null)
     if (!curSnap) return
 
-    const hasRealPos = curSnap.positions.some(
+    const matchingPos = curSnap.positions.find(
       (x) => x.symbol === updated.symbol && x.side === updated.side && new Decimal(x.qty).gt(0),
     )
+    const hasRealPos = Boolean(matchingPos)
+
+    // P0-6: Handle Binance Algo FINISHED state against actual position!
+    const slFinished = slOrder?.status === 'FINISHED'
+    const tpFinished = tpOrder?.status === 'FINISHED'
+    if (!hasRealPos && (slFinished || tpFinished)) {
+      const finProt = slFinished ? slOrder! : tpOrder!
+      const fallbackPx = slFinished ? updated.stopLossPrice : (updated.takeProfitPrice ?? updated.avgEntryPrice)
+      const fillAvg =
+        Number(finProt.avgPrice) > 0
+          ? finProt.avgPrice
+          : Number(finProt.stopPrice) > 0
+            ? finProt.stopPrice
+            : String(fallbackPx)
+      await this.handleOrderEvent({
+        env: updated.env,
+        accountKey: updated.accountKey,
+        symbol: updated.symbol,
+        orderId: finProt.orderId,
+        clientOrderId: finProt.clientOrderId,
+        isAlgo: true,
+        side: finProt.side,
+        positionSide: finProt.positionSide,
+        orderType: finProt.type,
+        status: 'FILLED',
+        origQty: finProt.origQty,
+        executedQty: openExp.toFixed(),
+        avgPrice: fillAvg,
+        price: '0',
+        stopPrice: finProt.stopPrice,
+        reduceOnly: true,
+        realizedPnl: finProt.realizedPnl ?? '0',
+        feeUsdt: finProt.feeUsdt ?? '0',
+        eventTime: finProt.updateTime,
+      })
+      return
+    }
 
     if (hasRealPos) {
+      const heldQty = new Decimal(matchingPos!.qty)
       await this.withPlanLock(planId, async () => {
         const cur = this.getPlan(planId)
         if (cur && !TERMINAL_PLAN_STATES.has(cur.status)) {
           this.syncExcursionFromOrderOrSnap(cur, null, curSnap)
-          this.savePlan(cur)
+          // If FINISHED algo order partially reduced position before expiring/canceling, sync closedQty to actual heldQty
+          const curOpen = Decimal.max(0, new Decimal(cur.filledQty).minus(cur.closedQty))
+          if ((slFinished || tpFinished) && heldQty.lt(curOpen)) {
+            const reduced = curOpen.minus(heldQty)
+            const finProt = slFinished ? slOrder! : tpOrder!
+            const px =
+              Number(finProt.avgPrice) > 0
+                ? Number(finProt.avgPrice)
+                : Number(finProt.stopPrice) > 0
+                  ? Number(finProt.stopPrice)
+                  : slFinished
+                    ? cur.stopLossPrice
+                    : cur.takeProfitPrice || cur.avgEntryPrice
+            this.finalizeClosedPlan(
+              cur,
+              reduced,
+              px,
+              slFinished ? 'STOP_LOSS_PARTIAL' : 'TAKE_PROFIT_PARTIAL',
+              Number(finProt.feeUsdt || 0),
+              undefined,
+              true,
+            )
+          } else {
+            this.savePlan(cur)
+          }
         }
       })
 
       const latest = this.getPlan(planId)!
-      const slMissing =
-        !slOrder ||
-        INVALID_PROTECTION_STATES.has(String(slOrder.status || '').toUpperCase()) ||
-        new Decimal(latest.slCoveredQty).lt(openExp)
+      const latestOpenExp = Decimal.max(0, new Decimal(latest.filledQty).minus(latest.closedQty))
+      const nowMs = Date.now()
+      const slStatus = String(slOrder?.status || '').toUpperCase()
+      const tpStatus = String(tpOrder?.status || '').toUpperCase()
+      const slInFlight = IN_FLIGHT_ALGO_STATES.has(slStatus) && nowMs - Number(slOrder?.updateTime || nowMs) < 10_000
+      const tpInFlight = IN_FLIGHT_ALGO_STATES.has(tpStatus) && nowMs - Number(tpOrder?.updateTime || nowMs) < 10_000
+
+      // P0-3: Only declare SL/TP missing when queryOrder SUCCEEDED (slRes.ok === true) or no slClientId exists!
+      // A transient RPC timeout (slRes.ok === false) MUST NOT wipe a valid SL or trigger emergency close!
+      const slInvalidOrGone =
+        !latest.slClientId ||
+        (slRes.ok &&
+          !slInFlight &&
+          (!slOrder || INVALID_PROTECTION_STATES.has(slStatus) || slStatus === 'FINISHED'))
+      const slMissing = slInvalidOrGone || new Decimal(latest.slCoveredQty || '0').lt(latestOpenExp)
+
+      const tpInvalidOrGone =
+        latest.takeProfitPrice != null &&
+        (!latest.tpClientId ||
+          (tpRes.ok &&
+            !tpInFlight &&
+            (!tpOrder || INVALID_PROTECTION_STATES.has(tpStatus) || tpStatus === 'FINISHED')))
       const tpMissing =
         latest.takeProfitPrice != null &&
-        (!tpOrder ||
-          INVALID_PROTECTION_STATES.has(String(tpOrder.status || '').toUpperCase()) ||
-          new Decimal(latest.tpCoveredQty).lt(openExp))
+        (tpInvalidOrGone || new Decimal(latest.tpCoveredQty || '0').lt(latestOpenExp))
 
       if (slMissing || tpMissing) {
+        const hadExistingSl = Boolean(latest.slClientId)
         await this.withPlanLock(planId, async () => {
           const cur = this.getPlan(planId)
           if (cur && !TERMINAL_PLAN_STATES.has(cur.status)) {
@@ -2135,24 +2687,32 @@ export class TradePlanManager {
             this.savePlan(cur)
           }
         })
-        await this.ensureProtection(planId, port)
+        const critMsg =
+          explicitCriticalAlert ||
+          (slInvalidOrGone && hadExistingSl
+            ? `[风控告警] ${latest.symbol} 检测到原止损单失效 (${slStatus || 'NOT_FOUND'}) 且仍有持仓 ${heldQty.toFixed()}，已自动补挂新止损 ${latest.stopLossPrice}`
+            : undefined)
+        await this.ensureProtection(planId, port, critMsg ? { criticalAlert: critMsg } : undefined)
       }
       return
     }
 
-    // P0-3 Guard: If entryOrder JUST filled in this reconciliation cycle (or SL was attached moments ago and is still NEW),
+    // P0-3 Guard (15s protection window per V4 spec!):
+    // If entryOrder JUST filled in this reconciliation cycle, or SL was attached within <15s and is not invalidated,
     // do NOT cancel the newly placed stop-loss due to REST position propagation lag!
     const latestAfter = this.getPlan(planId)!
+    const slStillLive = !slRes.ok || !slOrder || slOrder.status === 'NEW' || IN_FLIGHT_ALGO_STATES.has(String(slOrder.status).toUpperCase())
     const recentlyProtectedWithLiveSl =
       justFilledInThisPass ||
       (latestAfter.lastProtectedAt > 0 &&
-        Date.now() - latestAfter.lastProtectedAt < 5_000 &&
-        (!slOrder || slOrder.status === 'NEW'))
+        Date.now() - latestAfter.lastProtectedAt < PROTECTION_SETTLE_GRACE_MS &&
+        slStillLive)
     if (recentlyProtectedWithLiveSl) {
       return
     }
 
-    // Position was genuinely flattened externally -> clean up orphan SL / TP / entry orders and close plan.
+    // Position was genuinely flattened externally -> clean up orphan SL / TP / active LIMIT close / entry orders and close plan.
+    let needEmergencyEntryRetry = false
     await this.withPlanLock(planId, async () => {
       const cur = this.getPlan(planId)
       if (cur && !TERMINAL_PLAN_STATES.has(cur.status)) {
@@ -2162,13 +2722,39 @@ export class TradePlanManager {
         if (cur.tpClientId) {
           await port.cancelOrder({ symbol: cur.symbol, clientOrderId: cur.tpClientId, orderId: cur.tpOrderId, isAlgo: true }).catch(() => {})
         }
+        if (cur.closeClientId) {
+          await this.cancelOrderVerified(port, {
+            symbol: cur.symbol,
+            clientOrderId: cur.closeClientId,
+            orderId: cur.closeOrderId || undefined,
+            isAlgo: false,
+          })
+          cur.closeClientId = ''
+          cur.closeOrderId = ''
+        }
         if (new Decimal(cur.filledQty).lt(cur.targetQty)) {
-          await port.cancelOrder({ symbol: cur.symbol, clientOrderId: cur.entryClientId, orderId: cur.entryOrderId, isAlgo: false }).catch(() => {})
+          const entryRes = await this.cancelOrderVerified(port, {
+            symbol: cur.symbol,
+            clientOrderId: cur.entryClientId,
+            orderId: cur.entryOrderId || undefined,
+            isAlgo: false,
+          })
+          if (!entryRes.ok) {
+            cur.status = 'EMERGENCY_CLOSING'
+            cur.lastError = '持仓已平清但撤销剩余入场单未获确认，等待重试'
+            this.savePlan(cur)
+            needEmergencyEntryRetry = true
+            return
+          }
+          cur.targetQty = cur.filledQty
         }
         const q = await port.getMarketQuote(cur.symbol).catch(() => null)
         this.finalizeClosedPlan(cur, openExp, q?.markPrice || cur.avgEntryPrice, 'RECONCILED_POSITION_FLAT')
       }
     })
+    if (needEmergencyEntryRetry) {
+      await this.retryEmergencyClose(planId, port, false)
+    }
   }
 
   async reconcileEnv(env: 'paper' | 'live'): Promise<{ env: string; checked: number; plans: TradePlanRecord[] }> {
@@ -2247,7 +2833,12 @@ export class TradePlanManager {
                 },
               })
             } catch {}
-          } else if (p.status === 'RECONCILING' || p.status === 'PROTECTING') {
+          } else if (
+            p.status === 'RECONCILING' ||
+            p.status === 'PROTECTING' ||
+            (p.status === 'PROTECTED' && now - p.updatedAt >= 15_000) ||
+            (p.status === 'ENTRY_WORKING' && now - p.updatedAt >= 15_000)
+          ) {
             await this.reconcileSinglePlan(p.planId, port).catch(() => {})
           }
         }

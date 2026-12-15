@@ -168,11 +168,12 @@ export class WorkspaceMirror {
   }
 
   private resolveStrategyFiles(root: string, id: string, ver: string): string[] {
+    // IV-2: Strictly match actual versioned strategy files under strategies/ — never allow .dsh/skills/*/SKILL.md to impersonate a strategy version!
     const candidates = [
       join(root, 'strategies', id, `${ver}.md`),
       join(root, 'strategies', id, `${ver}.rule.json`),
       join(root, 'strategies', `${id}-${ver}.md`),
-      join(root, '.dsh', 'skills', id, 'SKILL.md'),
+      join(root, 'strategies', `${id}-${ver}.rule.json`),
     ]
     const chunks: string[] = []
     for (const p of candidates) {
@@ -185,17 +186,28 @@ export class WorkspaceMirror {
 
   /**
    * Computes full 64-hex SHA-256 content hash for a strategy version.
-   * When strictIfRegistryExists = true and the bound workspace has a `strategies/` directory,
-   * verifies that the referenced strategy version file actually exists on disk so traceability never degrades to a bare tag.
+   * - When `requireRealFile` is true (Live mode, Aligned A3): strictly requires a bound, existing workspace AND
+   *   an actual versioned strategy file under `strategies/`, guaranteeing 100% `file:SHA256` attribution.
+   * - When `strictIfRegistryExists` is true (Paper mode): verifies the file exists whenever `strategies/` exists in a bound workspace,
+   *   while still permitting unbound standalone Paper testing to fall back to `tag:SHA256`.
    */
-  computeStrategyHash(strategyId: string, strategyVersion: string, strictIfRegistryExists = false): string {
+  computeStrategyHash(
+    strategyId: string,
+    strategyVersion: string,
+    opts: boolean | { strictIfRegistryExists?: boolean; requireRealFile?: boolean } = false,
+  ): string {
+    const strictIfRegistryExists = typeof opts === 'boolean' ? opts : Boolean(opts.strictIfRegistryExists)
+    const requireRealFile = typeof opts === 'object' && Boolean(opts.requireRealFile)
     const id = safeSegment(strategyId) || 'default'
     const ver = safeSegment(strategyVersion) || 'v1'
     const root = this.rootDir()
+    if (requireRealFile && !root) {
+      throw Error('硬风控拦截：Live 实盘模式必须绑定有效的量化工作区目录（workspacePath），以保证策略文件哈希完整可追溯')
+    }
     if (root) {
       const chunks = this.resolveStrategyFiles(root, id, ver)
       if (chunks.length > 0) return 'file:' + sha256Hex(chunks.join('\n---\n'))
-      if (strictIfRegistryExists && existsSync(join(root, 'strategies'))) {
+      if (requireRealFile || (strictIfRegistryExists && existsSync(join(root, 'strategies')))) {
         throw Error(
           `工作区 strategies/ 目录下未找到策略版本文件 strategies/${id}/${ver}.md（或 .rule.json），请先保存策略版本文件以保证完整哈希可追溯`,
         )

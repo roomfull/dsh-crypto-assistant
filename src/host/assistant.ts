@@ -422,9 +422,41 @@ export class Assistant {
             cur.mode === 'live'
               ? 'live:uid:' + (cur.boundLiveUid || this.store.uid(this.api.account) || 'unbound')
               : 'paper:default'
-          const counts = this.plans.getUnfinishedPlanSummary(cur.mode, curAccountKey)
+          const counts = { ...this.plans.getUnfinishedPlanSummary(cur.mode, curAccountKey) }
+
+          // P0-4 & Aligned A2: Also inspect actual exchange/paper open orders for residual dsh* autonomous orders!
+          const port = cur.mode === 'paper' ? this.paperUm : this.api.ready ? this.liveUm : null
+          if (port) {
+            const snap = await port.getAccountSnapshot().catch(() => null)
+            if (snap) {
+              const activePlans = this.plans.listPlans({ env: cur.mode, accountKey: curAccountKey, activeOnly: true })
+              const trackedCids = new Set<string>()
+              for (const ap of activePlans) {
+                if (ap.entryClientId) trackedCids.add(ap.entryClientId)
+                if (ap.slClientId) trackedCids.add(ap.slClientId)
+                if (ap.tpClientId) trackedCids.add(ap.tpClientId)
+                if (ap.closeClientId) trackedCids.add(ap.closeClientId)
+              }
+              let orphanNormal = 0
+              let orphanAlgo = 0
+              for (const o of snap.openOrders) {
+                const cid = String(o.clientOrderId || '')
+                if (/^dsh/i.test(cid) && !trackedCids.has(cid)) orphanNormal++
+              }
+              for (const ao of snap.openAlgoOrders) {
+                const cid = String(ao.clientOrderId || '')
+                if (/^dsh/i.test(cid) && !trackedCids.has(cid)) orphanAlgo++
+              }
+              if (orphanNormal > 0 || orphanAlgo > 0) {
+                counts.unfilledEntryOrders += orphanNormal
+                counts.activeStopOrders += orphanAlgo
+                counts.total += orphanNormal + orphanAlgo
+              }
+            }
+          }
+
           if (counts.total > 0) {
-            // P0-4 (Aligned A1): Strong mode-switch block — never auto-close or auto-cancel user positions/orders!
+            // P0-4 (Aligned A1 & A2): Strong mode-switch block — never auto-close or auto-cancel user positions/orders!
             return {
               blockedByActivePlans: true,
               env: cur.mode,
@@ -434,10 +466,20 @@ export class Assistant {
             }
           }
         }
+        const prevMode = cur.mode
         const next = this.risk.updateFromPanel(v, {
           connected: this.api.ready,
           uid: this.store.uid(this.api.account),
         })
+        if (next.mode !== prevMode) {
+          const nextAccKey =
+            next.mode === 'live'
+              ? 'live:uid:' + (next.boundLiveUid || 'unbound')
+              : next.mode === 'paper'
+                ? 'paper:default'
+                : undefined
+          this.hooks.pauseInactiveEnvOutbox(next.mode, nextAccKey)
+        }
         if (next.mode === 'live') void this.plans.reconcileActiveEnv().catch(() => {})
         return next
       }

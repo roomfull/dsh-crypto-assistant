@@ -1,6 +1,6 @@
-import { EMA, SMA, RSI, ATR, MACD, BollingerBands } from 'trading-signals'
-import { Engine, Structure, preset, score as computeFactorScore, type Frame } from '../research/engine'
-import { builtins, signals as researchSignals, type ScoreModel, type Side, type SmcOptions } from '../research/rules'
+import { EMA, SMA, BollingerBands, MACD } from 'trading-signals'
+import { Engine, Structure, preset, type Frame, type Funding, type Metric } from '../research/engine'
+import { builtins, higherFor, needsCapital, signals as researchSignals, type ScoreModel, type Side, type SmcOptions } from '../research/rules'
 import type { Bar } from '../market/analysis'
 import { check } from './rules'
 import type { Dict } from '../shared/model'
@@ -82,6 +82,8 @@ export type HookEvalInput = {
   }
   closedBars: Bar[]
   higherBars?: Bar[]
+  metrics?: Metric[]
+  funding?: Funding[]
   prevQuotePrice?: number
   unfilledAgeSec?: number
   position?: {
@@ -117,8 +119,12 @@ const ALLOWED_FIELDS = new Set<string>([
   'askPrice',
   'spreadBps',
   'change24h',
+  'funding',
   'fundingRate',
   'oi',
+  'oiChange',
+  'oiValue',
+  'macdSign',
   'open',
   'high',
   'low',
@@ -166,7 +172,6 @@ const ALLOWED_FIELDS = new Set<string>([
 function normalizeFieldAlias(name: string): string {
   if (name === 'rsi') return 'rsi14'
   if (name === 'atr') return 'atr14'
-  if (name === 'funding') return 'fundingRate'
   return name
 }
 
@@ -213,7 +218,8 @@ function validateOperand(op: unknown, allowRange = false) {
 }
 
 function sequenceStepToExpr(step: Dict): { expr: HookExpr; within: number } {
-  const within = readWithin(step, 16, 200)
+  // IV-1: Match research/engine.ts matches() where omitted step.within defaults to 1!
+  const within = readWithin(step, 1, 200)
   if ('expr' in step && step.expr) {
     return { expr: step.expr as HookExpr, within }
   }
@@ -243,12 +249,15 @@ function sequenceStepToExpr(step: Dict): { expr: HookExpr; within: number } {
 }
 
 /**
- * Inspects an expression (including full v1.rule.json Strategy objects) to determine
+ * Inspects an expression (including full v1.rule.json Strategy objects or top-level Rule[] arrays) to determine
  * whether higher-timeframe K-lines are referenced (returns requested interval e.g. '4h', or null).
  */
-export function exprNeedsHigherBars(expr: unknown): string | null {
+export function exprNeedsHigherBars(expr: unknown, baseInterval = '15m'): string | null {
   if (!expr || typeof expr !== 'object') return null
-  const rootHigher = typeof (expr as Dict).higher === 'string' ? String((expr as Dict).higher) : '4h'
+  const root = Array.isArray(expr) ? ({ all: expr } as Dict) : (expr as Dict)
+  const model = resolveScoreModel(root.model)
+  const rootHigher =
+    typeof root.higher === 'string' ? String(root.higher) : (model.higher ?? higherFor(baseInterval) ?? '4h')
   let needed = false
   const visit = (node: unknown) => {
     if (!node || typeof node !== 'object' || needed) return
@@ -273,11 +282,51 @@ export function exprNeedsHigherBars(expr: unknown): string | null {
 }
 
 /**
- * Validates both native HookExpr trees AND research/rules.ts Strategy / Rule objects (isomorphic with v1.rule.json).
+ * Aligned A1: Inspects an expression to determine whether 5m derivatives metrics (OI change + long/short ratio)
+ * and settled fundingRate series must be fetched on-demand so `score` / `oi` / `ratio` / `funding` match strategy_backtest 100%.
+ */
+export function exprNeedsCapitalData(expr: unknown): boolean {
+  if (!expr || typeof expr !== 'object') return false
+  const root = Array.isArray(expr) ? ({ all: expr } as Dict) : (expr as Dict)
+  const model = resolveScoreModel(root.model)
+  const modelUsesCapital = needsCapital(model)
+  let needed = false
+  const visit = (node: unknown) => {
+    if (!node || typeof node !== 'object' || needed) return
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item)
+      return
+    }
+    const d = node as Dict
+    const k = String(d.key ?? d.field ?? d.left ?? '')
+    if (k === 'oi' || k === 'oiChange' || k === 'oiValue' || k === 'ratio' || k === 'funding') {
+      needed = true
+      return
+    }
+    if (k === 'score' && modelUsesCapital) {
+      needed = true
+      return
+    }
+    if (d.all) visit(d.all)
+    if (d.any) visit(d.any)
+    if (d.not) visit(d.not)
+    if (d.sequence) visit(d.sequence)
+    if (d.expr) visit(d.expr)
+  }
+  visit(expr)
+  return needed
+}
+
+/**
+ * Validates both native HookExpr trees, research/rules.ts Strategy / Rule objects (isomorphic with v1.rule.json),
+ * AND top-level Rule[] / HookExpr[] arrays (normalized as `{ all: [...] }`).
  */
 export function validateHookExpr(expr: unknown, depth = 0, counter = { count: 0 }): HookExpr {
   check(depth <= 8, '条件表达式嵌套层级不能超过 8 层')
   check(++counter.count <= 96, '条件表达式节点总数不能超过 96 个')
+  if (Array.isArray(expr) && depth === 0) {
+    return validateHookExpr({ all: expr }, 0, counter)
+  }
   check(expr && typeof expr === 'object' && !Array.isArray(expr), '条件表达式须为 JSON 对象')
   const e = expr as Dict
 
@@ -379,21 +428,7 @@ function resolveScoreModel(exprModel: unknown): ScoreModel {
   return preset('composite', false)
 }
 
-function computeLiveFallbackScore(model: ScoreModel, frame: Frame, smc: Structure, side: Side): number | null {
-  const exact = frame.scores[side]
-  if (exact != null && Number.isFinite(exact)) return exact
-  const detailed = computeFactorScore(model, frame.values, smc, side, true)
-  if (detailed.vetoed) return 0
-  if (detailed.score != null && Number.isFinite(detailed.score)) return detailed.score
-  if (detailed.coverage > 0 && Array.isArray(detailed.parts)) {
-    let earned = 0
-    for (const p of detailed.parts) {
-      if (typeof p.points === 'number' && Number.isFinite(p.points)) earned += p.points
-    }
-    return Math.round((earned / detailed.coverage) * 10000) / 100
-  }
-  return null
-}
+const asFinite = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 
 function buildSeries(input: HookEvalInput, scoreModel: ScoreModel, smcOpts?: Partial<SmcOptions>): ComputedSeries {
   const bars = input.closedBars
@@ -429,31 +464,6 @@ function buildSeries(input: HookEvalInput, scoreModel: ScoreModel, smcOpts?: Par
         }),
       )
     }
-    for (const p of [20, 50, 200] as const) {
-      const ind = new SMA(p)
-      const arr = closes.map((c) => {
-        const v = ind.update(c, false)
-        return v != null ? Number(v) : null
-      })
-      pushSeries(`ma${p}`, arr)
-      if (p === 20) pushSeries('sma20', arr)
-    }
-    const rsi = new RSI(14)
-    pushSeries(
-      'rsi14',
-      closes.map((c) => {
-        const v = rsi.update(c, false)
-        return v != null ? Number(v) : null
-      }),
-    )
-    const atr = new ATR(14)
-    pushSeries(
-      'atr14',
-      bars.map((b) => {
-        const v = atr.update({ high: b.high, low: b.low, close: b.close }, false)
-        return v != null ? Number(v) : null
-      }),
-    )
     const macd = new MACD(new EMA(12), new EMA(26), new EMA(9))
     const mLine: (number | null)[] = []
     const mSig: (number | null)[] = []
@@ -484,15 +494,11 @@ function buildSeries(input: HookEvalInput, scoreModel: ScoreModel, smcOpts?: Par
 
     const vSma = new SMA(20)
     const vSmaArr: (number | null)[] = []
-    const vRatioArr: (number | null)[] = []
     for (const v of vols) {
       const avg = vSma.update(v, false)
-      const numAvg = avg != null ? Number(avg) : null
-      vSmaArr.push(numAvg)
-      vRatioArr.push(numAvg && numAvg > 0 ? v / numAvg : null)
+      vSmaArr.push(avg != null ? Number(avg) : null)
     }
     pushSeries('volSma20', vSmaArr)
-    pushSeries('volumeRatio', vRatioArr)
 
     const hh20: (number | null)[] = []
     const ll20: (number | null)[] = []
@@ -514,17 +520,21 @@ function buildSeries(input: HookEvalInput, scoreModel: ScoreModel, smcOpts?: Par
     pushSeries('highestHigh20', hh20)
     pushSeries('lowestLow20', ll20)
 
-    // Build isomorphic research Engine frames for trend, higher, ma, score, and SMC structure!
+    // IV-1 & Aligned A1: Run the EXACT research Engine (with real higherBars, 5m metrics, and funding series)
+    // and read volumeRatio, ma20/50/200, rsi, atr, trend, higher, ma, change, buyRatio, oiChange, ratio, funding, and score
+    // directly from Engine frames — 100.000% mathematically identical to strategy_backtest with zero ad-hoc score rescaling!
     const lastBarEnd = bars[n - 1].end
-    const fundingSeries =
-      input.quote.fundingRate != null && Number.isFinite(input.quote.fundingRate)
-        ? [{ ts: Math.max(0, lastBarEnd - 60_000), rate: input.quote.fundingRate }]
-        : []
+    const fundingSeries: Funding[] =
+      input.funding && input.funding.length > 0
+        ? input.funding
+        : input.quote.fundingRate != null && Number.isFinite(input.quote.fundingRate)
+          ? [{ ts: Math.max(0, lastBarEnd - 60_000), rate: input.quote.fundingRate }]
+          : []
     const eng = new Engine(
       {
         bars,
         higher: input.higherBars ?? [],
-        metrics: [],
+        metrics: input.metrics ?? [],
         funding: fundingSeries,
       },
       scoreModel,
@@ -532,19 +542,34 @@ function buildSeries(input: HookEvalInput, scoreModel: ScoreModel, smcOpts?: Par
     )
     researchFrames = []
     for (const b of bars) {
-      const f = eng.step(b)
-      f.scores = {
-        long: computeLiveFallbackScore(scoreModel, f, eng.s, 'long'),
-        short: computeLiveFallbackScore(scoreModel, f, eng.s, 'short'),
-      }
-      researchFrames.push(f)
+      researchFrames.push(eng.step(b))
     }
     smc = eng.s
-    pushSeries('trend', researchFrames.map((f) => (typeof f.values.trend === 'number' ? f.values.trend : null)))
-    pushSeries('higher', researchFrames.map((f) => (typeof f.values.higher === 'number' ? f.values.higher : null)))
-    pushSeries('ma', researchFrames.map((f) => (typeof f.values.ma === 'number' ? f.values.ma : null)))
-    pushSeries('change', researchFrames.map((f) => (typeof f.values.change === 'number' ? f.values.change : (input.quote.change24h ?? null))))
-    pushSeries('buyRatio', researchFrames.map((f) => (typeof f.values.buyRatio === 'number' ? f.values.buyRatio : (input.quote.buyRatio ?? null))))
+
+    const ma20Arr = researchFrames.map((f) => asFinite(f.values.ma20))
+    pushSeries('ma20', ma20Arr)
+    pushSeries('sma20', ma20Arr)
+    pushSeries('ma50', researchFrames.map((f) => asFinite(f.values.ma50)))
+    pushSeries('ma200', researchFrames.map((f) => asFinite(f.values.ma200)))
+    pushSeries('rsi14', researchFrames.map((f) => asFinite(f.values.rsi)))
+    pushSeries('atr14', researchFrames.map((f) => asFinite(f.values.atr)))
+    pushSeries('volumeRatio', researchFrames.map((f) => asFinite(f.values.volumeRatio)))
+    pushSeries('macdSign', researchFrames.map((f) => asFinite(f.values.macd)))
+    pushSeries('trend', researchFrames.map((f) => asFinite(f.values.trend)))
+    pushSeries('higher', researchFrames.map((f) => asFinite(f.values.higher)))
+    pushSeries('ma', researchFrames.map((f) => asFinite(f.values.ma)))
+    pushSeries('change', researchFrames.map((f) => asFinite(f.values.change)))
+    pushSeries(
+      'buyRatio',
+      researchFrames.map((f) => asFinite(f.values.buyRatio) ?? (input.quote.buyRatio ?? null)),
+    )
+    pushSeries('oiChange', researchFrames.map((f) => asFinite(f.values.oi)))
+    pushSeries('oiValue', researchFrames.map((f) => asFinite(f.values.oiValue)))
+    pushSeries(
+      'ratio',
+      researchFrames.map((f) => asFinite(f.values.ratio) ?? (input.quote.ratio != null && Number.isFinite(input.quote.ratio) ? input.quote.ratio : null)),
+    )
+    pushSeries('funding', researchFrames.map((f) => asFinite(f.values.funding)))
   }
 
   const q = input.quote
@@ -649,7 +674,7 @@ function treeUsesDirectionalSignals(expr: unknown): boolean {
 }
 
 export function evaluateHookExpr(
-  expr: HookExpr,
+  expr: HookExpr | HookExpr[],
   input: HookEvalInput,
 ): { hit: boolean; details: string[] } {
   const validated = validateHookExpr(expr)
@@ -720,7 +745,10 @@ export function evaluateHookExpr(
       return ok
     }
 
-    const leftOp = (e.left ?? e.field ?? e.key) as Operand
+    const isResearchRuleStyle = 'key' in e && e.key !== undefined && e.left === undefined && e.field === undefined
+    let leftOp = (e.left ?? e.field ?? e.key) as Operand
+    if (isResearchRuleStyle && leftOp === 'oi') leftOp = 'oiChange'
+    if (isResearchRuleStyle && leftOp === 'macd') leftOp = 'macdSign'
     const rightOp = (e.right ?? e.value)!
     const leftVal = resolveValue(leftOp, ctx, input, barBackFromTail, 0, effectiveSide)
     if (leftVal == null) {

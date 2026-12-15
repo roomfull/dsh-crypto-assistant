@@ -23,6 +23,21 @@ const allCatalogTools: Tool[] = JSON.parse(readFileSync(new URL('./catalog-2.1.j
 
 function makeCustomPortHarness(t: test.TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-adv-r2-'))
+  for (const sid of [
+    'r2-p0-1',
+    'r2-p0-2',
+    'r2-p0-2b',
+    'r2-p0-3',
+    'r2-p0-5',
+    'r2-p0-6',
+    'r2-p0-8a',
+    'r2-p0-8b',
+    'r2-freshness',
+    'r2-timeout',
+  ]) {
+    mkdirSync(join(dir, 'strategies', sid), { recursive: true })
+    writeFileSync(join(dir, 'strategies', sid, 'v1.md'), `# ${sid} v1\n`)
+  }
   const store = new Store(join(dir, 'r2.sqlite'))
   t.after(() => {
     store.close()
@@ -1040,12 +1055,12 @@ test('[R2-IV-All] 模拟盘保证金拒单/IOC过期/reset清计划/MFE与平仓
   const closedTrade = await plans.closePlan({ planId: traded.planId })
   const acctAfter = await paper.getAccountSnapshot()
 
-  assert.equal(closedTrade.mfeUsdt, 10, 'Plan MFE must capture peak +10 USDT unrealized profit before pullback')
-  // Entry fee = 1000 * 0.0005 = 0.5; Exit fee = 1005 * 0.0005 = 0.5025 -> total fee = 1.0025; gross PnL = 5 -> net = 3.9975!
-  assert.equal(closedTrade.feeUsdt, 1.0025, 'Plan feeUsdt must include BOTH entry fee (0.5) and active close fee (0.5025)')
+  assert.equal(closedTrade.mfeUsdt, 9.8, 'Plan MFE must capture peak +9.8 USDT unrealized profit (1010 - 1000.2 entry after 2bps impact slippage)')
+  // Entry @ 1000.2 (fee = 0.5001), Exit @ 1005 * 0.9998 = 1004.799 (fee = 0.5024) -> total fee = 1.0025!
+  assert.equal(closedTrade.feeUsdt, 1.0025, 'Plan feeUsdt must include BOTH entry fee (0.5001) and active close fee (0.5024)')
   const planNet = Number((closedTrade.realizedPnl - closedTrade.feeUsdt).toFixed(6))
   const paperNet = Number((acctAfter.equityUsdt - 10000).toFixed(6))
-  assert.equal(planNet, paperNet, 'Plan net PnL (3.9975) must exactly equal Paper account net equity change!')
+  assert.equal(planNet, paperNet, 'Plan net PnL must exactly equal Paper account net equity change!')
 
   // Log experiment -> verify strategyHash & memoryHash persisted, and rebuildAll produces 100% identical camelCase JSONL!
   plans.logExperiment({

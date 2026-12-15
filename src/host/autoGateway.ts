@@ -51,7 +51,16 @@ export type UmOrderEvent = {
   side: 'BUY' | 'SELL'
   positionSide: 'BOTH' | 'LONG' | 'SHORT'
   orderType: string
-  status: 'NEW' | 'PARTIALLY_FILLED' | 'FILLED' | 'CANCELED' | 'EXPIRED' | 'REJECTED' | 'TRIGGERED'
+  status:
+    | 'NEW'
+    | 'PARTIALLY_FILLED'
+    | 'FILLED'
+    | 'CANCELED'
+    | 'EXPIRED'
+    | 'REJECTED'
+    | 'TRIGGERING'
+    | 'TRIGGERED'
+    | 'FINISHED'
   origQty: string
   executedQty: string
   avgPrice: string
@@ -256,7 +265,7 @@ export class LiveUmGateway implements UmExecutionPort {
           const bid = Number(item?.bidPrice ?? 0)
           const ask = Number(item?.askPrice ?? 0)
           if (bid > 0 && ask > 0) {
-            return { bidPrice: bid, askPrice: ask, time: Number(item?.time ?? Date.now()) }
+            return { bidPrice: bid, askPrice: ask, time: Number(item?.time ?? item?.T ?? item?.E ?? 0) }
           }
         } catch (err) {
           if (!this.api.catalog.entries.has('futures_usds.orderBook')) throw err
@@ -267,7 +276,7 @@ export class LiveUmGateway implements UmExecutionPort {
         const bid = Number(ob?.bids?.[0]?.[0] ?? 0)
         const ask = Number(ob?.asks?.[0]?.[0] ?? 0)
         check(bid > 0 && ask > 0, `无法获取 ${sym} 实时买卖盘口报价`)
-        return { bidPrice: bid, askPrice: ask, time: Number(ob?.T ?? ob?.E ?? Date.now()) }
+        return { bidPrice: bid, askPrice: ask, time: Number(ob?.T ?? ob?.E ?? ob?.time ?? 0) }
       }
       throw Error(`MCP 目录缺少 ${sym} 盘口查询工具`)
     }
@@ -287,8 +296,10 @@ export class LiveUmGateway implements UmExecutionPort {
     const bidPrice = book.bidPrice
     const askPrice = book.askPrice
     const lastPrice = Number(ticker?.price ?? markPrice)
-    const markTs = Number(markItem?.time ?? 0)
-    const quoteTs = markTs > 0 && book.time > 0 ? Math.min(markTs, book.time) : (markTs || book.time || 0)
+    const markTs = Number(markItem?.time ?? markItem?.E ?? 0)
+    // P0-8d: Never fabricate Date.now() when upstream responses lack an authentic exchange timestamp!
+    const quoteTs =
+      markTs > 0 && book.time > 0 ? Math.min(markTs, book.time) : markTs > 0 ? markTs : book.time > 0 ? book.time : 0
     const fundingRate = markItem?.lastFundingRate != null ? Number(markItem.lastFundingRate) : undefined
     const nextFundingTime = markItem?.nextFundingTime != null ? Number(markItem.nextFundingTime) : undefined
     const oi = ticker?.oi != null ? Number(ticker.oi) : undefined
@@ -369,37 +380,43 @@ export class LiveUmGateway implements UmExecutionPort {
       return this.incomeCache.value
     }
 
-    if (!this.api.catalog.entries.has('futures_usds.getIncomeHistory')) {
-      return this.computeLocalRealizedToday('live:uid:' + uid, dayKey)
-    }
+    check(
+      this.api.catalog.entries.has('futures_usds.getIncomeHistory'),
+      '当前 MCP 目录缺少 futures_usds.getIncomeHistory 真实日损益核验工具，已拒绝实盘风险放行',
+    )
 
-    const startTime = utc8DayStartMs(now)
+    const dayStart = utc8DayStartMs(now)
+    let cursorStart = dayStart
     const seenTranIds = new Set<string>()
     let sum = new Decimal(0)
 
-    for (let page = 1; page <= 10; page++) {
+    for (let page = 1; page <= 12; page++) {
       const res = await this.api.read(
         'futures_usds.getIncomeHistory',
-        { startTime, limit: 1000, page },
+        { startTime: cursorStart, limit: 1000 },
         6000,
       )
       const list = Array.isArray(res) ? res : rows(res, ['incomes', 'rows', 'data'])
+      let maxTsInBatch = cursorStart
       for (const item of list) {
         const tranKey = item?.tranId != null ? `${item.tranId}:${item.incomeType || ''}` : ''
         if (tranKey) {
           if (seenTranIds.has(tranKey)) continue
           seenTranIds.add(tranKey)
         }
+        const t = Number(item?.time ?? dayStart)
+        if (t > maxTsInBatch) maxTsInBatch = t
         const asset = String(item?.asset || 'USDT').toUpperCase()
         if (asset !== 'USDT') continue
         const kind = String(item?.incomeType || '').toUpperCase()
         if (!REALIZED_INCOME_TYPES.has(kind)) continue
-        const t = Number(item?.time ?? startTime)
-        if (t < startTime) continue
+        if (t < dayStart) continue
         const val = new Decimal(item?.income ?? 0)
         if (val.isFinite()) sum = sum.plus(val)
       }
       if (list.length < 1000) break
+      check(page < 12, '当日交易所资金流水条数超过 12,000 条风控核验上限，已触发实盘保护拦截')
+      cursorStart = maxTsInBatch > cursorStart ? maxTsInBatch : cursorStart + 1
     }
 
     const realized = Number(sum.toFixed(6))
