@@ -208,15 +208,20 @@ test('[R4-P0-1] closePlan 平仓被交易所拒绝且撤入场单刚发现部分
 
 test('[R4-P0-2] 多会话并发切换模式与开仓互斥锁串行化，且切换 Paper 后严禁 AI 跨环境修改/平掉存量复活的 Live 计划', async (t) => {
   const prevHome = process.env.HOME
+  const prevDshHome = process.env.DSH_HOME
   const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-r4-p02-home-'))
   const wsDir = mkdtempSync(join(tmpdir(), 'dsh-r4-p02-ws-'))
   seedWorkspaceStrategies(wsDir, ['r4-p0-2'])
   process.env.HOME = fakeHome
+  process.env.DSH_HOME = join(fakeHome, '.dsh')
   const app = new Assistant()
 
   t.after(() => {
     app.close()
-    process.env.HOME = prevHome
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    if (prevDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevDshHome
     rmSync(fakeHome, { recursive: true, force: true })
     rmSync(wsDir, { recursive: true, force: true })
   })

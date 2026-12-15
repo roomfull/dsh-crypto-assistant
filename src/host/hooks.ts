@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Store } from './store'
+import { addColumns, migrateSchema } from './schema'
 import type { Feeds } from '../market/feeds'
 import { RiskGuard, utc8DayKey } from './riskGuard'
 import type { TradePlanManager, PlanWakeNotice } from './tradePlan'
@@ -109,7 +110,7 @@ export class HookEngine {
     private readonly notifyDesktop?: (msg: string) => void,
     private readonly coalesceWindowMs = 3000,
   ) {
-    this.store.db.exec(`
+    migrateSchema(this.store.db, 'hooks', `
       CREATE TABLE IF NOT EXISTS quant_hooks (
         id TEXT PRIMARY KEY,
         env TEXT NOT NULL,
@@ -161,16 +162,15 @@ export class HookEngine {
         day_key TEXT PRIMARY KEY,
         signal_wakeups INTEGER NOT NULL DEFAULT 0
       );
-    `)
-    for (const ddl of [
-      `ALTER TABLE hook_outbox ADD COLUMN message_id TEXT NOT NULL DEFAULT ''`,
-      `ALTER TABLE hook_outbox ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]'`,
-      `ALTER TABLE hook_outbox ADD COLUMN summaries_json TEXT NOT NULL DEFAULT '[]'`,
-    ]) {
-      try {
-        this.store.db.exec(ddl)
-      } catch {}
-    }
+    `, [
+      (db) => {
+        addColumns(db, 'hook_outbox', [
+          "message_id TEXT NOT NULL DEFAULT ''",
+          "items_json TEXT NOT NULL DEFAULT '[]'",
+          "summaries_json TEXT NOT NULL DEFAULT '[]'",
+        ])
+      },
+    ])
 
     this.store.db
       .prepare(`UPDATE hook_outbox SET status='pending' WHERE status='delivering'`)

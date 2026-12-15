@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { Decimal } from 'decimal.js'
 import type { Store } from './store'
+import { addColumns, migrateSchema } from './schema'
 import { RiskGuard, utc8DayKey } from './riskGuard'
 import { ExchangeError, sanitizeMessage } from './catalog'
 import { check } from './rules'
@@ -188,7 +189,7 @@ export class TradePlanManager {
     private readonly mirror: WorkspaceMirror,
     private readonly resolvePort: (env?: 'paper' | 'live') => UmExecutionPort,
   ) {
-    this.store.db.exec(`
+    migrateSchema(this.store.db, 'plans', `
       CREATE TABLE IF NOT EXISTS quant_plans (
         plan_id TEXT PRIMARY KEY,
         env TEXT NOT NULL,
@@ -347,36 +348,37 @@ export class TradePlanManager {
         model_id TEXT NOT NULL,
         ts INTEGER NOT NULL
       );
-    `)
-    for (const ddl of [
-      `ALTER TABLE quant_plans ADD COLUMN entry_base_filled_qty TEXT NOT NULL DEFAULT '0'`,
-      `ALTER TABLE quant_plans ADD COLUMN entry_base_open_qty TEXT NOT NULL DEFAULT '0'`,
-      `ALTER TABLE quant_plans ADD COLUMN entry_base_avg_price REAL NOT NULL DEFAULT 0`,
-      `ALTER TABLE quant_plans ADD COLUMN entry_order_exec_qty TEXT NOT NULL DEFAULT '0'`,
-      `ALTER TABLE quant_plans ADD COLUMN entry_order_avg_price REAL NOT NULL DEFAULT 0`,
-      `ALTER TABLE quant_plans ADD COLUMN entry_order_fee_usdt REAL NOT NULL DEFAULT 0`,
-      `ALTER TABLE quant_plans ADD COLUMN tp_covered_qty TEXT NOT NULL DEFAULT '0'`,
-      `ALTER TABLE quant_plans ADD COLUMN close_client_id TEXT NOT NULL DEFAULT ''`,
-      `ALTER TABLE quant_plans ADD COLUMN close_order_id TEXT NOT NULL DEFAULT ''`,
-      `ALTER TABLE quant_plans ADD COLUMN close_filled_qty TEXT NOT NULL DEFAULT '0'`,
-      `ALTER TABLE quant_plans ADD COLUMN close_base_closed_qty TEXT NOT NULL DEFAULT '0'`,
-      `ALTER TABLE quant_plans ADD COLUMN close_base_avg_exit_price REAL NOT NULL DEFAULT 0`,
-      `ALTER TABLE quant_plans ADD COLUMN close_fee_usdt REAL NOT NULL DEFAULT 0`,
-      `ALTER TABLE quant_plans ADD COLUMN pending_cancel_orders TEXT NOT NULL DEFAULT '[]'`,
-      `ALTER TABLE quant_plans ADD COLUMN reconcile_misses INTEGER NOT NULL DEFAULT 0`,
-      `ALTER TABLE quant_plans ADD COLUMN closed_at INTEGER`,
-      `ALTER TABLE quant_plans ADD COLUMN last_protected_at INTEGER NOT NULL DEFAULT 0`,
-      `ALTER TABLE quant_plans ADD COLUMN last_exposure_add_at INTEGER NOT NULL DEFAULT 0`,
-      `ALTER TABLE quant_plans ADD COLUMN risk_decision_deadline_at INTEGER NOT NULL DEFAULT 0`,
-      `ALTER TABLE quant_plans ADD COLUMN risk_breach_reason TEXT NOT NULL DEFAULT ''`,
-      `ALTER TABLE quant_plans ADD COLUMN cost_verify_pending INTEGER NOT NULL DEFAULT 0`,
-      `ALTER TABLE quant_experiments ADD COLUMN strategy_hash TEXT NOT NULL DEFAULT ''`,
-      `ALTER TABLE quant_experiments ADD COLUMN memory_hash TEXT NOT NULL DEFAULT ''`,
-    ]) {
-      try {
-        this.store.db.exec(ddl)
-      } catch {}
-    }
+    `, [
+      (db) => {
+        addColumns(db, 'quant_plans', [
+          "entry_base_filled_qty TEXT NOT NULL DEFAULT '0'",
+          "entry_base_open_qty TEXT NOT NULL DEFAULT '0'",
+          'entry_base_avg_price REAL NOT NULL DEFAULT 0',
+          "entry_order_exec_qty TEXT NOT NULL DEFAULT '0'",
+          'entry_order_avg_price REAL NOT NULL DEFAULT 0',
+          'entry_order_fee_usdt REAL NOT NULL DEFAULT 0',
+          "tp_covered_qty TEXT NOT NULL DEFAULT '0'",
+          "close_client_id TEXT NOT NULL DEFAULT ''",
+          "close_order_id TEXT NOT NULL DEFAULT ''",
+          "close_filled_qty TEXT NOT NULL DEFAULT '0'",
+          "close_base_closed_qty TEXT NOT NULL DEFAULT '0'",
+          'close_base_avg_exit_price REAL NOT NULL DEFAULT 0',
+          'close_fee_usdt REAL NOT NULL DEFAULT 0',
+          "pending_cancel_orders TEXT NOT NULL DEFAULT '[]'",
+          'reconcile_misses INTEGER NOT NULL DEFAULT 0',
+          'closed_at INTEGER',
+          'last_protected_at INTEGER NOT NULL DEFAULT 0',
+          'last_exposure_add_at INTEGER NOT NULL DEFAULT 0',
+          'risk_decision_deadline_at INTEGER NOT NULL DEFAULT 0',
+          "risk_breach_reason TEXT NOT NULL DEFAULT ''",
+          'cost_verify_pending INTEGER NOT NULL DEFAULT 0',
+        ])
+        addColumns(db, 'quant_experiments', [
+          "strategy_hash TEXT NOT NULL DEFAULT ''",
+          "memory_hash TEXT NOT NULL DEFAULT ''",
+        ])
+      },
+    ])
     this.migrateExistingPlansToOrderTable()
   }
 
@@ -495,7 +497,9 @@ export class TradePlanManager {
         this.store.db.exec('ROLLBACK')
         throw e
       }
-    } catch {}
+    } catch (error) {
+      throw new Error(`quant_plan_orders 历史委托回填失败，${String(error)}`, { cause: error })
+    }
   }
 
   private withHandoffLock<T>(accountKey: string, symbol: string, fn: () => Promise<T>): Promise<T> {

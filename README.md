@@ -47,10 +47,10 @@
 
 ### 方式一：通过 GitHub Release 预构建包安装（推荐）
 
-固定版本、免编译，且完全跳过安装期脚本执行：
+固定版本、免编译，且完全跳过安装期脚本执行（含模拟盘旧表 `update_time → updated_at` 与早期持仓 `created_at` 自动无损迁移，无需重置模拟盘；升级前建议先备份本地数据库）：
 
 ```sh
-dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.2.0/dsh-crypto-assistant-3.2.0.tgz --ignore-scripts
+dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.2.2/dsh-crypto-assistant-3.2.2.tgz --ignore-scripts
 ```
 
 ### 方式二：直接从 GitHub 仓库一键安装
@@ -149,7 +149,9 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 ```sh
 npm ci
 npm run check        # 依次执行 TypeScript 类型检查、离线单测、前后台构建与隔离环境冒烟测试
-npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.0.tgz
+npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.2.tgz
+# 退出 DeepSeek Harness 后安装本地构建
+dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.2.2.tgz" --offline --ignore-scripts
 ```
 
 详细测试覆盖矩阵与 56 项行为核对清单见 [VERIFICATION.md](./VERIFICATION.md)。

@@ -1,5 +1,6 @@
 import { Decimal } from 'decimal.js'
 import type { Store } from './store'
+import { addColumns, atomic, migrateSchema } from './schema'
 import type { Feeds } from '../market/feeds'
 import { ExchangeError } from './catalog'
 import { check } from './rules'
@@ -58,7 +59,7 @@ export class PaperUmGateway implements UmExecutionPort {
     quoteOverride?: QuoteProvider,
   ) {
     this.quoteOverride = quoteOverride
-    this.store.db.exec(`
+    migrateSchema(this.store.db, 'paper_um', `
       CREATE TABLE IF NOT EXISTS paper_um_account (
         account_key TEXT PRIMARY KEY,
         balance_usdt REAL NOT NULL,
@@ -116,16 +117,26 @@ export class PaperUmGateway implements UmExecutionPort {
         fee_usdt REAL NOT NULL,
         ts INTEGER NOT NULL
       );
-    `)
-    for (const ddl of [
-      'ALTER TABLE paper_um_positions ADD COLUMN last_funding_ts INTEGER NOT NULL DEFAULT 0',
-      "ALTER TABLE paper_um_orders ADD COLUMN fee_usdt TEXT NOT NULL DEFAULT '0'",
-      "ALTER TABLE paper_um_orders ADD COLUMN realized_pnl TEXT NOT NULL DEFAULT '0'",
-    ]) {
-      try {
-        this.store.db.exec(ddl)
-      } catch {}
-    }
+    `, [
+      (db) => {
+        const orders = new Set(db.prepare('PRAGMA table_info(paper_um_orders)').all().map((r) => r.name))
+        if (orders.has('update_time')) {
+          if (orders.has('updated_at')) throw new Error('paper_um_orders 同时存在 update_time 和 updated_at')
+          db.exec('ALTER TABLE paper_um_orders RENAME COLUMN update_time TO updated_at')
+        }
+        addColumns(db, 'paper_um_orders', ["fee_usdt TEXT NOT NULL DEFAULT '0'", "realized_pnl TEXT NOT NULL DEFAULT '0'"])
+        addColumns(db, 'paper_um_positions', ['last_funding_ts INTEGER NOT NULL DEFAULT 0'])
+      },
+      (db) => {
+        const positions = db.prepare('PRAGMA table_info(paper_um_positions)').all()
+        if (!positions.some((r) => r.name === 'created_at')) {
+          db.exec('ALTER TABLE paper_um_positions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0')
+          // Legacy positions have no entry timestamp. Use their last recorded time
+          // as a conservative funding anchor, leaving existing funding slots intact.
+          db.exec('UPDATE paper_um_positions SET created_at=updated_at')
+        }
+      },
+    ])
     const maxRow = this.store.db
       .prepare('SELECT COUNT(*) AS cnt FROM paper_um_orders')
       .get() as { cnt?: number } | undefined
@@ -482,7 +493,21 @@ export class PaperUmGateway implements UmExecutionPort {
     fillPrice: number,
     isMaker: boolean,
     requireActiveInDb = false,
-  ): { realizedPnl: number; feeUsdt: number } {
+  ) {
+    // Commit the order claim, position, balance and realized ledger together.
+    // A failed write leaves resting orders eligible for the next tick.
+    const notify = atomic(this.store.db, () => this.persistFill(order, fillPrice, isMaker, requireActiveInDb))
+    notify?.()
+  }
+
+  private persistFill(
+    order: StoredPaperOrder,
+    fillPrice: number,
+    isMaker: boolean,
+    requireActiveInDb: boolean,
+  ): (() => void) | undefined {
+    const qty = new Decimal(order.origQty).minus(order.executedQty)
+    if (qty.lte(0)) return
     const k = this.accountKey()
     const now = Date.now()
     if (requireActiveInDb) {
@@ -493,10 +518,8 @@ export class PaperUmGateway implements UmExecutionPort {
            WHERE account_key=? AND order_id=? AND status IN ('NEW','PARTIALLY_FILLED')`,
         )
         .run(now, k, order.orderId)
-      if (Number(claimed.changes ?? 0) === 0) return { realizedPnl: 0, feeUsdt: 0 }
+      if (Number(claimed.changes ?? 0) === 0) return
     }
-    const qty = new Decimal(order.origQty).minus(order.executedQty)
-    if (qty.lte(0)) return { realizedPnl: 0, feeUsdt: 0 }
     const feeRate = isMaker ? MAKER_FEE_RATE : TAKER_FEE_RATE
     let fee = qty.mul(fillPrice).mul(feeRate)
     const existingRow = this.store.db
@@ -515,8 +538,7 @@ export class PaperUmGateway implements UmExecutionPort {
         order.status = 'EXPIRED'
         order.updateTime = now
         this.saveOrder(order)
-        this.emit(order, 'EXPIRED', '0', '0')
-        return { realizedPnl: 0, feeUsdt: 0 }
+        return () => this.emit(order, 'EXPIRED', '0', '0')
       }
       this.store.db
         .prepare(
@@ -533,8 +555,7 @@ export class PaperUmGateway implements UmExecutionPort {
           order.status = 'EXPIRED'
           order.updateTime = now
           this.saveOrder(order)
-          this.emit(order, 'EXPIRED', '0', '0')
-          return { realizedPnl: 0, feeUsdt: 0 }
+          return () => this.emit(order, 'EXPIRED', '0', '0')
         }
         const totalQty = posQty.plus(qty)
         const nextEntry = posQty.mul(posEntry).plus(qty.mul(fillPrice)).div(totalQty)
@@ -588,10 +609,8 @@ export class PaperUmGateway implements UmExecutionPort {
       this.store.db
         .prepare('INSERT INTO paper_um_realized (account_key, symbol, day_key, realized_pnl, fee_usdt, ts) VALUES (?, ?, ?, ?, ?, ?)')
         .run(k, order.symbol, utc8DayKey(now), realized.toNumber(), fee.toNumber(), now)
-      this.emit(order, 'FILLED', realized.toFixed(6), fee.toFixed(6), capturedMfe, capturedMae)
+      return () => this.emit(order, 'FILLED', realized.toFixed(6), fee.toFixed(6), capturedMfe, capturedMae)
     }
-
-    return { realizedPnl: realized.toNumber(), feeUsdt: fee.toNumber() }
   }
 
   /**
@@ -676,7 +695,6 @@ export class PaperUmGateway implements UmExecutionPort {
 
     if (req.type === 'MARKET') {
       const fillPx = this.marketImpactPrice(req.side, quote)
-      this.saveOrder(order)
       this.applyFill(order, fillPx, false)
       return order
     }
@@ -695,11 +713,11 @@ export class PaperUmGateway implements UmExecutionPort {
       this.emit(order, 'EXPIRED', '0', '0')
       return order
     }
-    this.saveOrder(order)
     if (crosses) {
       const fillPx = req.side === 'BUY' ? Math.min(limitPx, quote.askPrice || limitPx) : Math.max(limitPx, quote.bidPrice || limitPx)
       this.applyFill(order, fillPx, false)
     } else {
+      this.saveOrder(order)
       this.emit(order, 'NEW')
     }
     return order
@@ -795,7 +813,6 @@ export class PaperUmGateway implements UmExecutionPort {
       createdAt: now,
       updateTime: now,
     }
-    this.saveOrder(order)
     if (req.type === 'MARKET') {
       const fillPx = this.marketImpactPrice(req.side, quote)
       this.applyFill(order, fillPx, false)
@@ -807,6 +824,7 @@ export class PaperUmGateway implements UmExecutionPort {
         const fillPx = req.side === 'BUY' ? Math.min(limitPx, quote.askPrice || limitPx) : Math.max(limitPx, quote.bidPrice || limitPx)
         this.applyFill(order, fillPx, false)
       } else {
+        this.saveOrder(order)
         this.emit(order, 'NEW')
       }
     }
