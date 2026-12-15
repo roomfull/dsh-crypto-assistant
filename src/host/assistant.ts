@@ -314,6 +314,9 @@ export class Assistant {
   }
 
   async dispatchTradePlan(v: Dict, meta: { sessionId?: string; modelId?: string } = {}): Promise<any> {
+    if (meta.sessionId) {
+      this.hooks?.noteActiveSession?.(meta.sessionId)
+    }
     const action = String(v.action || 'status').trim()
     const cfg = this.risk.config
     switch (action) {
@@ -333,10 +336,18 @@ export class Assistant {
           accountKey: port.accountKey(),
           activeOnly: true,
         })
+        const dailyLossTriggered = this.risk.isDailyLossTriggered(snap.dailyNetPnlUsdt)
+        const circuitBroken = this.risk.isCircuitBroken(snap.dailyNetPnlUsdt, port.env)
+        const riskAdvisory =
+          port.env === 'paper' && dailyLossTriggered
+            ? `[模拟盘日亏复盘提醒] 当日累计净盈亏 ${snap.dailyNetPnlUsdt.toFixed(2)} USDT 已触及复盘阈值 -${cfg.maxDailyLossUsdt} USDT（模拟培养模式未锁盘，请先深度复盘亏损原因后再决定后续操作）`
+            : undefined
         return {
           authMode: cfg.mode,
           autonomousEnabled: !cfg.paused,
-          circuitBroken: this.risk.isCircuitBroken(snap.dailyNetPnlUsdt),
+          circuitBroken,
+          dailyLossTriggered,
+          ...(riskAdvisory ? { riskAdvisory } : {}),
           riskConfig: cfg,
           account: snap,
           activePlans,
@@ -532,10 +543,14 @@ export class Assistant {
         const outerCur = this.risk.config
         const isModeChange = v.mode !== undefined && v.mode !== outerCur.mode
         if (!isModeChange) {
-          return this.risk.updateFromPanel(v, {
+          const updated = this.risk.updateFromPanel(v, {
             connected: this.api.ready,
             uid: this.store.uid(this.api.account),
           })
+          if (updated.aiDecisionTimeoutSec === 0) {
+            this.plans?.disarmAutoTrimDeadlinesOnAlertOnlyMode?.()
+          }
+          return updated
         }
 
         const lockKey =

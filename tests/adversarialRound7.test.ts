@@ -502,7 +502,6 @@ test('[R7-R6CoreFixes] 轮换 addClientId 迟到复活、断流平/加仓反向�
 
   // 11: Closed base position on working LIMIT plan NEVER pollutes avgEntryPrice when working LIMIT order subsequently fills!
   const ctx11b = setupR7Harness(t, { aiDecisionTimeoutSec: 1 })
-  ctx11b.risk.updateFromPanel({ maxSymbolExposureUsdt: 955 }, { connected: false })
   const late11b = await makeTimedOutPlan(ctx11b, tightLong)
   const lim11b = await ctx11b.plans.openPlan({ ...tightLong, entryType: 'LIMIT', entryPrice: 94800, quantity: '0.008' })
   // Create second symbol or tighten cap after late fill merges so watchdog flattens the 0.010 base while we test fresh cost basis:

@@ -575,6 +575,10 @@ export class HookEngine {
   }
 
   async manage(v: Dict, sessionFromAgent?: string): Promise<any> {
+    const callerSession = String(v.sessionId || sessionFromAgent || '').trim()
+    if (callerSession) {
+      this.noteActiveSession(callerSession)
+    }
     const action = String(v.action || 'list').trim()
     if (action === 'list') {
       const { env, accountKey } = v.allEnvs ? { env: undefined, accountKey: undefined } : this.currentEnvContext()
@@ -954,6 +958,114 @@ export class HookEngine {
    * so process shutdowns or crashes during a coalesce window never lose an event.
    * Rapid non-CRITICAL events within `coalesceWindowMs` merge durably into the pending SQLite row.
    */
+  noteActiveSession(sessionId?: string, env?: 'paper' | 'live', accountKey?: string) {
+    const sid = String(sessionId || '').trim()
+    if (!sid) return
+    const ctx = env && accountKey ? { env, accountKey } : this.currentEnvContext()
+    this.store.set(`lastActiveSession:${ctx.env}:${ctx.accountKey}`, sid)
+    this.store.set('lastActiveSession:any', sid)
+    try {
+      const bound = this.store.db
+        .prepare(
+          `UPDATE hook_outbox SET session_id=? WHERE status='pending' AND session_id='' AND env=? AND account_key=?`,
+        )
+        .run(sid, ctx.env, ctx.accountKey)
+      if (Number(bound.changes ?? 0) > 0) {
+        void this.processOutbox()
+      }
+    } catch {}
+  }
+
+  resolveTargetSessionId(env: 'paper' | 'live', accountKey: string, explicitSessionId?: string): string {
+    const archivedRaw = this.hostCtx?.get?.('workspaceRegistry')?.archivedSessionIds
+    const archived = new Set<string>(Array.isArray(archivedRaw) ? archivedRaw.map(String) : [])
+    const isUsable = (s?: string | null): s is string => Boolean(s && s.trim() && !archived.has(s.trim()))
+
+    if (isUsable(explicitSessionId)) return explicitSessionId.trim()
+
+    try {
+      const activePlanRows = this.store.db
+        .prepare(
+          `SELECT session_id FROM quant_plans
+           WHERE env=? AND account_key=? AND session_id != '' AND status NOT IN ('CLOSED','CANCELED','REJECTED')
+           ORDER BY updated_at DESC LIMIT 10`,
+        )
+        .all(env, accountKey) as { session_id?: string }[]
+      for (const r of activePlanRows) {
+        if (isUsable(r.session_id)) return r.session_id.trim()
+      }
+    } catch {}
+
+    try {
+      const activeHookRows = this.store.db
+        .prepare(
+          `SELECT session_id FROM quant_hooks
+           WHERE env=? AND account_key=? AND session_id != '' AND status='active'
+           ORDER BY updated_at DESC LIMIT 10`,
+        )
+        .all(env, accountKey) as { session_id?: string }[]
+      for (const r of activeHookRows) {
+        if (isUsable(r.session_id)) return r.session_id.trim()
+      }
+    } catch {}
+
+    const lastEnvSid = this.store.get<string>(`lastActiveSession:${env}:${accountKey}`, '')
+    if (isUsable(lastEnvSid)) return lastEnvSid.trim()
+
+    try {
+      const recentPlanRows = this.store.db
+        .prepare(
+          `SELECT session_id FROM quant_plans
+           WHERE env=? AND account_key=? AND session_id != ''
+           ORDER BY updated_at DESC LIMIT 10`,
+        )
+        .all(env, accountKey) as { session_id?: string }[]
+      for (const r of recentPlanRows) {
+        if (isUsable(r.session_id)) return r.session_id.trim()
+      }
+    } catch {}
+
+    try {
+      const recentHookRows = this.store.db
+        .prepare(
+          `SELECT session_id FROM quant_hooks
+           WHERE env=? AND account_key=? AND session_id != ''
+           ORDER BY updated_at DESC LIMIT 10`,
+        )
+        .all(env, accountKey) as { session_id?: string }[]
+      for (const r of recentHookRows) {
+        if (isUsable(r.session_id)) return r.session_id.trim()
+      }
+    } catch {}
+
+    const lastAnySid = this.store.get<string>('lastActiveSession:any', '')
+    if (isUsable(lastAnySid)) return lastAnySid.trim()
+
+    const tokenSids = [...this.latestSessionTokens.keys()].reverse()
+    for (const sid of tokenSids) {
+      if (isUsable(sid)) return sid.trim()
+    }
+
+    try {
+      const agentsMap = this.hostCtx?.get?.('agents')
+      if (agentsMap && typeof agentsMap.keys === 'function') {
+        for (const sid of agentsMap.keys()) {
+          const s = String(sid || '')
+          if (isUsable(s)) return s.trim()
+        }
+      }
+      const sessionsMap = this.hostCtx?.get?.('sessions')
+      if (sessionsMap && typeof sessionsMap.keys === 'function') {
+        for (const sid of sessionsMap.keys()) {
+          const s = String(sid || '')
+          if (isUsable(s)) return s.trim()
+        }
+      }
+    } catch {}
+
+    return ''
+  }
+
   enqueueWakeup(args: {
     env: 'paper' | 'live'
     accountKey: string
@@ -963,22 +1075,28 @@ export class HookEngine {
     detail: Dict
   }) {
     const now = Date.now()
+    const explicitSid = String(args.sessionId || '').trim()
+    const targetSessionId = explicitSid
+      ? explicitSid
+      : args.priority === 'CRITICAL'
+        ? this.resolveTargetSessionId(args.env, args.accountKey)
+        : ''
     if (args.priority === 'CRITICAL') {
       this.notifyDesktop?.(args.summary)
-      this.insertOutboxRow(args.env, args.accountKey, args.sessionId, args.priority, [args.summary], [args.detail], now, now)
-      if (args.sessionId) void this.processOutbox(now)
+      this.insertOutboxRow(args.env, args.accountKey, targetSessionId, args.priority, [args.summary], [args.detail], now, now)
+      if (targetSessionId) void this.processOutbox(now)
       return
     }
 
     const rank: Record<HookPriority, number> = { CRITICAL: 4, TRADE: 3, SIGNAL: 2, RESEARCH: 1 }
-    if (this.coalesceWindowMs > 0 && args.sessionId) {
+    if (this.coalesceWindowMs > 0 && targetSessionId) {
       const pending = this.store.db
         .prepare(
           `SELECT * FROM hook_outbox
            WHERE status='pending' AND attempts=0 AND env=? AND account_key=? AND session_id=? AND next_retry_at > ?
            ORDER BY created_at DESC LIMIT 1`,
         )
-        .get(args.env, args.accountKey, args.sessionId, now) as any
+        .get(args.env, args.accountKey, targetSessionId, now) as any
       if (pending) {
         let summaries: string[] = []
         let items: Dict[] = []
@@ -1014,15 +1132,15 @@ export class HookEngine {
 
     if (!this.checkAndConsumeDailyBudget(args.priority)) return
 
-    const deliverAt = this.coalesceWindowMs > 0 && args.sessionId ? now + this.coalesceWindowMs : now
-    this.insertOutboxRow(args.env, args.accountKey, args.sessionId, args.priority, [args.summary], [args.detail], now, deliverAt)
+    const deliverAt = this.coalesceWindowMs > 0 && targetSessionId ? now + this.coalesceWindowMs : now
+    this.insertOutboxRow(args.env, args.accountKey, targetSessionId, args.priority, [args.summary], [args.detail], now, deliverAt)
 
-    if (!args.sessionId) return
+    if (!targetSessionId) return
     if (this.coalesceWindowMs <= 0) {
       void this.processOutbox(now)
       return
     }
-    const bucketKey = `${args.env}:${args.accountKey}:${args.sessionId}`
+    const bucketKey = `${args.env}:${args.accountKey}:${targetSessionId}`
     if (!this.coalesceTimers.has(bucketKey)) {
       const timer = setTimeout(() => {
         this.coalesceTimers.delete(bucketKey)
@@ -1047,7 +1165,10 @@ export class HookEngine {
     const messageId = randomUUID()
     const summary = summaries.length === 1 ? summaries[0] : `${summaries[0]} 等 ${summaries.length} 项事件触发`
     const payload = this.formatOutboxPayload(env, priority, summary, items, now)
-    const initialStatus = sessionId ? 'pending' : 'delivered'
+    // Keep CRITICAL alerts pending even when sessionId is temporarily '' on cold boot so they bind & deliver once a session attaches;
+    // non-CRITICAL headless calls without a sessionId remain recorded as delivered without hijacking unrelated hooks.
+    const initialStatus = sessionId || priority === 'CRITICAL' ? 'pending' : 'delivered'
+    const deliveredAt = initialStatus === 'delivered' ? now : null
     this.store.db
       .prepare(
         `INSERT INTO hook_outbox (id, message_id, env, account_key, session_id, priority, summary, payload, items_json, summaries_json, status, attempts, next_retry_at, last_error, created_at, delivered_at)
@@ -1067,7 +1188,7 @@ export class HookEngine {
         initialStatus,
         nextRetryAt,
         now,
-        sessionId ? null : now,
+        deliveredAt,
       )
     this.mirror.appendJsonl('wakeups.jsonl', {
       id,
@@ -1077,7 +1198,7 @@ export class HookEngine {
       summary: summary.slice(0, 120),
       status: initialStatus,
       createdAt: now,
-      deliveredAt: sessionId ? null : now,
+      deliveredAt,
     })
   }
 
@@ -1240,16 +1361,19 @@ export class HookEngine {
     try {
       for (const row of due) {
         const id = String(row.id)
-        const sessionId = String(row.session_id || '')
+        const rowEnv = row.env === 'live' ? 'live' : 'paper'
+        let sessionId = String(row.session_id || '')
         if (!sessionId) {
-          this.store.db.prepare(`UPDATE hook_outbox SET status='delivered', delivered_at=? WHERE id=?`).run(Date.now(), id)
-          continue
+          sessionId = this.resolveTargetSessionId(rowEnv, String(row.account_key || ''))
+          if (!sessionId) {
+            continue
+          }
+          this.store.db.prepare(`UPDATE hook_outbox SET session_id=? WHERE id=?`).run(sessionId, id)
         }
 
         // P1-2: Never deliver non-CRITICAL notifications across a switched/inactive trading environment!
         const rowPrio = String(row.priority || 'SIGNAL') as HookPriority
         const curMode = this.risk.config.mode
-        const rowEnv = row.env === 'live' ? 'live' : 'paper'
         const expectedAccKey =
           curMode === 'live' ? 'live:uid:' + (this.risk.config.boundLiveUid || 'unbound') : 'paper:default'
         if (
