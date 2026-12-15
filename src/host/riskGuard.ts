@@ -530,6 +530,10 @@ export class RiskGuard {
     side: 'LONG' | 'SHORT'
     entryPrice: number
     riskQty: string
+    openQty?: string
+    openEntryPrice?: number
+    pendingQty?: string
+    pendingEntryPrice?: number
     currentStopLoss: number
     newStopLoss?: number
     newTakeProfit?: number
@@ -559,19 +563,28 @@ export class RiskGuard {
         }
       }
 
-      // P0-5: Always enforce single-trade maxRiskPerTradeUsdt when modifying stop-loss!
-      // If newStopLoss is already in profit/breakeven relative to entryPrice, directional stop risk is 0 (allowed).
-      const qty = new Decimal(args.riskQty || 0)
-      if (cfg.maxRiskPerTradeUsdt > 0 && args.entryPrice > 0 && qty.gt(0)) {
-        const entry = new Decimal(args.entryPrice)
+      // P0-5 & R5-04: Enforce single-trade maxRiskPerTradeUsdt across BOTH current open cost basis AND any working pending entry/add leg!
+      const openQ =
+        args.openQty != null ? Decimal.max(0, new Decimal(args.openQty)) : Decimal.max(0, new Decimal(args.riskQty || 0))
+      const openPx =
+        args.openEntryPrice != null && args.openEntryPrice > 0
+          ? new Decimal(args.openEntryPrice)
+          : new Decimal(args.entryPrice || 0)
+      const pendQ = args.pendingQty != null ? Decimal.max(0, new Decimal(args.pendingQty)) : new Decimal(0)
+      const pendPx =
+        args.pendingEntryPrice != null && args.pendingEntryPrice > 0 ? new Decimal(args.pendingEntryPrice) : openPx
+      const totalQty = openQ.plus(pendQ)
+
+      if (cfg.maxRiskPerTradeUsdt > 0 && totalQty.gt(0) && (openPx.gt(0) || pendPx.gt(0))) {
+        const combEntry = openQ.mul(openPx).plus(pendQ.mul(pendPx)).div(totalQty)
         const sl = new Decimal(args.newStopLoss)
-        const lossPerUnit = args.side === 'LONG' ? entry.minus(sl) : sl.minus(entry)
+        const lossPerUnit = args.side === 'LONG' ? combEntry.minus(sl) : sl.minus(combEntry)
         if (lossPerUnit.gt(0)) {
-          const estRoundTripFee = entry.plus(sl).mul(qty).mul('0.0005')
-          const plannedLoss = lossPerUnit.mul(qty).plus(estRoundTripFee)
+          const estRoundTripFee = openQ.mul(openPx).plus(pendQ.mul(pendPx)).plus(sl.mul(totalQty)).mul('0.0005')
+          const plannedLoss = lossPerUnit.mul(totalQty).plus(estRoundTripFee)
           check(
             plannedLoss.lte(cfg.maxRiskPerTradeUsdt),
-            `硬风控拦截：修改后单笔计划止损亏损（含预估手续费）将达 ${plannedLoss.toFixed(2)} USDT，超过上限 ${cfg.maxRiskPerTradeUsdt} USDT`,
+            `硬风控拦截：修改后单笔计划止损亏损（含在途挂单与预估手续费）将达 ${plannedLoss.toFixed(2)} USDT，超过上限 ${cfg.maxRiskPerTradeUsdt} USDT`,
           )
         }
       }
@@ -581,5 +594,56 @@ export class RiskGuard {
       if (args.side === 'LONG') check(args.newTakeProfit > args.markPrice, '多单止盈价必须高于当前标记价')
       else check(args.newTakeProfit < args.markPrice, '空单止盈价必须低于当前标记价')
     }
+  }
+
+  exceedsMergedHardRisk(args: {
+    symbol: string
+    side: 'LONG' | 'SHORT'
+    mergedOpenQty: string
+    mergedAvgEntryPrice: number
+    pendingQty?: string
+    pendingEntryPrice?: number
+    stopLossPrice: number
+    markPrice: number
+    otherSymbolExposureUsdt?: number
+  }): { exceeded: boolean; reason: string } {
+    const cfg = this.config
+    const openQ = Decimal.max(0, new Decimal(args.mergedOpenQty || '0'))
+    const pendQ = Decimal.max(0, new Decimal(args.pendingQty || '0'))
+    const totQ = openQ.plus(pendQ)
+    if (totQ.lte(0)) return { exceeded: false, reason: '' }
+
+    const openPx = new Decimal(args.mergedAvgEntryPrice > 0 ? args.mergedAvgEntryPrice : args.markPrice)
+    const pendPx = new Decimal(args.pendingEntryPrice && args.pendingEntryPrice > 0 ? args.pendingEntryPrice : openPx)
+    const combEntry = openQ.mul(openPx).plus(pendQ.mul(pendPx)).div(totQ)
+    const sl = new Decimal(args.stopLossPrice)
+    const lossPerUnit = args.side === 'LONG' ? combEntry.minus(sl) : sl.minus(combEntry)
+    if (cfg.maxRiskPerTradeUsdt > 0 && lossPerUnit.gt(0)) {
+      const estFees = openQ.mul(openPx).plus(pendQ.mul(pendPx)).plus(sl.mul(totQ)).mul('0.0005')
+      const plannedLoss = lossPerUnit.mul(totQ).plus(estFees)
+      if (plannedLoss.gt(cfg.maxRiskPerTradeUsdt)) {
+        return {
+          exceeded: true,
+          reason: `合并后单笔止损风险 ${plannedLoss.toFixed(2)} USDT 超过上限 ${cfg.maxRiskPerTradeUsdt} USDT`,
+        }
+      }
+    }
+
+    const refMark = new Decimal(args.markPrice > 0 ? args.markPrice : args.mergedAvgEntryPrice)
+    const symNotional = openQ.mul(refMark).plus(pendQ.mul(pendPx))
+    if (cfg.maxSymbolExposureUsdt > 0 && symNotional.gt(cfg.maxSymbolExposureUsdt)) {
+      return {
+        exceeded: true,
+        reason: `合并后 ${args.symbol} 敞口 ${symNotional.toFixed(2)} USDT 超过单币上限 ${cfg.maxSymbolExposureUsdt} USDT`,
+      }
+    }
+    const totNotional = symNotional.plus(args.otherSymbolExposureUsdt || 0)
+    if (cfg.maxTotalExposureUsdt > 0 && totNotional.gt(cfg.maxTotalExposureUsdt)) {
+      return {
+        exceeded: true,
+        reason: `合并后总敞口 ${totNotional.toFixed(2)} USDT 超过总上限 ${cfg.maxTotalExposureUsdt} USDT`,
+      }
+    }
+    return { exceeded: false, reason: '' }
   }
 }

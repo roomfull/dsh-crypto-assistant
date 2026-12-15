@@ -70,6 +70,8 @@ export type UmOrderEvent = {
   realizedPnl: string
   feeUsdt: string
   eventTime: number
+  tradeId?: string
+  executionType?: string
   posMfeUsdt?: number
   posMaeUsdt?: number
 }

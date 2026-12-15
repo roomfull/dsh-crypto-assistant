@@ -1109,11 +1109,10 @@ export class HookEngine {
             const res = evaluateHookExpr(expr, evalInput)
             latest.lastEvalDetail = res.details.slice(0, 6).join('; ')
 
-            // Aligned A1 (IV-2): If 5m derivatives (OI / LongShortRatio / Funding) have not yet published within 90s
-            // of bar close, do NOT advance lastBarTime yet — retry on subsequent ticks until data arrives or 90s elapses!
+            // R5-10 & Aligned A2: Within 90s of bar close, wait for the exact latest 5m derivatives bucket (`expectedMetricTs`)
+            // before either triggering or advancing lastBarTime; once >= 90s elapses, fall back to Engine's <10m tolerance!
             if (
               latest.onBarClose &&
-              !res.hit &&
               res.pendingCapitalData &&
               latestClosedBarEnd > 0 &&
               now - latestClosedBarEnd < 90_000

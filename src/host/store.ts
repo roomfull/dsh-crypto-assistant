@@ -28,6 +28,7 @@ function parseTimestamp(raw: unknown): number {
 
 export class Store {
   db: DatabaseSync
+  closed = false
   constructor(path = join(dataDir(), 'assistant.sqlite')) {
     this.db = new DatabaseSync(path)
     this.db.exec(`PRAGMA busy_timeout=3000;
@@ -180,6 +181,7 @@ export class Store {
     }
   }
   close() {
+    this.closed = true
     this.db.close()
   }
 }

@@ -281,32 +281,63 @@ export function exprNeedsHigherBars(expr: unknown, baseInterval = '15m'): string
   return needed ? rootHigher : null
 }
 
-/**
- * Aligned A1: Inspects an expression to determine whether 5m derivatives metrics (OI change + long/short ratio)
- * and settled fundingRate series must be fetched on-demand so `score` / `oi` / `ratio` / `funding` match strategy_backtest 100%.
- */
-export function exprNeedsCapitalData(expr: unknown): boolean {
-  if (!expr || typeof expr !== 'object') return false
+export type CapitalDeps = {
+  needsMetrics: boolean
+  needsOiChange: boolean
+  needsRatio: boolean
+  needsFunding: boolean
+}
+
+function extractOperandField(op: unknown): string {
+  if (typeof op === 'string') return op
+  if (op && typeof op === 'object' && !Array.isArray(op)) {
+    const m = op as MetricRef & { key?: string }
+    return String(m.field ?? m.key ?? '')
+  }
+  return ''
+}
+
+export function analyzeCapitalDeps(expr: unknown): CapitalDeps {
+  const deps: CapitalDeps = {
+    needsMetrics: false,
+    needsOiChange: false,
+    needsRatio: false,
+    needsFunding: false,
+  }
+  if (!expr || typeof expr !== 'object') return deps
   const root = Array.isArray(expr) ? ({ all: expr } as Dict) : (expr as Dict)
   const model = resolveScoreModel(root.model)
   const modelUsesCapital = needsCapital(model)
-  let needed = false
+  const markField = (raw: string) => {
+    if (!raw) return
+    if (raw === 'oi' || raw === 'oiChange') {
+      deps.needsMetrics = true
+      deps.needsOiChange = true
+    } else if (raw === 'oiValue') {
+      deps.needsMetrics = true
+    } else if (raw === 'ratio') {
+      deps.needsMetrics = true
+      deps.needsRatio = true
+    } else if (raw === 'funding') {
+      deps.needsFunding = true
+    } else if (raw === 'score' && modelUsesCapital) {
+      deps.needsMetrics = true
+      deps.needsOiChange = true
+      deps.needsRatio = true
+      deps.needsFunding = true
+    }
+  }
   const visit = (node: unknown) => {
-    if (!node || typeof node !== 'object' || needed) return
+    if (!node || typeof node !== 'object') return
     if (Array.isArray(node)) {
       for (const item of node) visit(item)
       return
     }
     const d = node as Dict
-    const k = String(d.key ?? d.field ?? d.left ?? '')
-    if (k === 'oi' || k === 'oiChange' || k === 'oiValue' || k === 'ratio' || k === 'funding') {
-      needed = true
-      return
-    }
-    if (k === 'score' && modelUsesCapital) {
-      needed = true
-      return
-    }
+    const leftKey = String(d.key ?? extractOperandField(d.left ?? d.field) ?? '')
+    markField(leftKey)
+    const rightKey = extractOperandField(d.right ?? d.value)
+    markField(rightKey)
     if (d.all) visit(d.all)
     if (d.any) visit(d.any)
     if (d.not) visit(d.not)
@@ -314,7 +345,16 @@ export function exprNeedsCapitalData(expr: unknown): boolean {
     if (d.expr) visit(d.expr)
   }
   visit(expr)
-  return needed
+  return deps
+}
+
+/**
+ * Aligned A1/A2: Inspects an expression to determine whether 5m derivatives metrics (OI change + long/short ratio)
+ * and settled fundingRate series must be fetched on-demand so `score` / `oi` / `ratio` / `funding` match strategy_backtest 100%.
+ */
+export function exprNeedsCapitalData(expr: unknown): boolean {
+  const deps = analyzeCapitalDeps(expr)
+  return deps.needsMetrics || deps.needsFunding
 }
 
 /**
@@ -684,7 +724,14 @@ export function evaluateHookExpr(
     return ctx.smc
   }
 
-  const evalSingleLeafAt = (e: Dict, barBackFromTail: number, evalSide: Side | undefined, recordTrace: boolean): boolean => {
+  type TriBool = boolean | null
+  const triAnd = (a: TriBool, b: TriBool): TriBool => {
+    if (a === false || b === false) return false
+    if (a === null || b === null) return null
+    return true
+  }
+
+  const evalSingleLeafAt = (e: Dict, barBackFromTail: number, evalSide: Side | undefined, recordTrace: boolean): TriBool => {
     const rawKey = String(e.key ?? e.field ?? e.left ?? '')
     const effectiveSide: Side | undefined =
       e.direction === 'long' || e.direction === 'short'
@@ -703,7 +750,7 @@ export function evaluateHookExpr(
       if (ALLOWED_SMC.has(rawKey)) {
         const n = input.closedBars.length
         const targetIdx = n - 1 - barBackFromTail
-        if (targetIdx < 0) return false
+        if (targetIdx < 0) return null
         const smc = ensureSmc()
         const matched = smc.events.some(
           (ev) => ev.kind === rawKey && ev.index === targetIdx && (dirNum === 0 || ev.direction === dirNum),
@@ -722,15 +769,19 @@ export function evaluateHookExpr(
               ? (f.values[rawKey] as number)
               : null
         if (rawSign == null || !Number.isFinite(rawSign)) {
-          if (recordTrace) details.push(`${rawKey}=null -> false`)
-          return false
+          if (recordTrace) details.push(`${rawKey}=null -> null`)
+          return null
         }
         const ok = dirNum !== 0 ? rawSign === dirNum : rawSign !== 0
         if (recordTrace) details.push(`${rawKey}(${rawSign}) dir=${effectiveSide || 'nonZero'} -> ${ok}`)
         return ok
       }
       const val = resolveValue(rawKey, ctx, input, barBackFromTail, 0, effectiveSide)
-      const ok = val != null && val > 0
+      if (val == null) {
+        if (recordTrace) details.push(`${rawKey}=null -> null`)
+        return null
+      }
+      const ok = val > 0
       if (recordTrace) details.push(`${rawKey}=${val} -> ${ok}`)
       return ok
     }
@@ -742,8 +793,8 @@ export function evaluateHookExpr(
     const rightOp = (e.right ?? e.value)!
     const leftVal = resolveValue(leftOp, ctx, input, barBackFromTail, 0, effectiveSide)
     if (leftVal == null) {
-      if (recordTrace) details.push(`${JSON.stringify(leftOp)}=null -> false`)
-      return false
+      if (recordTrace) details.push(`${JSON.stringify(leftOp)}=null -> null`)
+      return null
     }
 
     if (e.op === 'between') {
@@ -755,16 +806,16 @@ export function evaluateHookExpr(
 
     const rightVal = resolveValue(rightOp as Operand, ctx, input, barBackFromTail, 0, effectiveSide)
     if (rightVal == null) {
-      if (recordTrace) details.push(`right(${JSON.stringify(rightOp)})=null -> false`)
-      return false
+      if (recordTrace) details.push(`right(${JSON.stringify(rightOp)})=null -> null`)
+      return null
     }
 
     if (e.op === 'cross_above' || e.op === 'cross_below') {
       const prevLeft = resolveValue(leftOp, ctx, input, barBackFromTail, 1, effectiveSide)
       const prevRight = resolveValue(rightOp as Operand, ctx, input, barBackFromTail, 1, effectiveSide)
       if (prevLeft == null || prevRight == null) {
-        if (recordTrace) details.push(`${e.op}: 缺少前一采样基准 -> false`)
-        return false
+        if (recordTrace) details.push(`${e.op}: 缺少前一采样基准 -> null`)
+        return null
       }
       const ok =
         e.op === 'cross_above'
@@ -788,24 +839,45 @@ export function evaluateHookExpr(
     return ok
   }
 
-  const evalNodeAt = (node: HookExpr, barBackFromTail = 0, evalSide: Side | undefined = undefined, recordTrace = true): boolean => {
+  const evalNodeAt = (node: HookExpr, barBackFromTail = 0, evalSide: Side | undefined = undefined, recordTrace = true): TriBool => {
     const nd = node as Dict
     const hasAll = Array.isArray(nd.all)
     const hasAny = Array.isArray(nd.any)
     const hasSeq = Array.isArray(nd.sequence)
 
     if (hasAll || hasAny || hasSeq) {
-      if (hasAll && !(nd.all as HookExpr[]).every((c) => evalNodeAt(c, barBackFromTail, evalSide, recordTrace))) {
-        return false
+      let combined: TriBool = true
+      if (hasAll) {
+        let allRes: TriBool = true
+        for (const c of nd.all as HookExpr[]) {
+          const r = evalNodeAt(c, barBackFromTail, evalSide, recordTrace)
+          if (r === false) {
+            allRes = false
+            break
+          }
+          if (r === null) allRes = null
+        }
+        if (allRes === false) return false
+        combined = triAnd(combined, allRes)
       }
-      if (hasAny && !(nd.any as HookExpr[]).some((c) => evalNodeAt(c, barBackFromTail, evalSide, recordTrace))) {
-        return false
+      if (hasAny) {
+        let anyRes: TriBool = false
+        for (const c of nd.any as HookExpr[]) {
+          const r = evalNodeAt(c, barBackFromTail, evalSide, recordTrace)
+          if (r === true) {
+            anyRes = true
+            break
+          }
+          if (r === null) anyRes = null
+        }
+        if (anyRes === false) return false
+        combined = triAnd(combined, anyRes)
       }
       if (hasSeq) {
         const n = input.closedBars.length
         if (n === 0) {
-          if (recordTrace) details.push('sequence: 无收盘K线 -> false')
-          return false
+          if (recordTrace) details.push('sequence: 无收盘K线 -> null')
+          return null
         }
         let at = n - 1 - barBackFromTail
         const steps = (nd.sequence as Dict[]).map((s) => sequenceStepToExpr(s))
@@ -813,34 +885,42 @@ export function evaluateHookExpr(
           const { expr: stepExpr, within } = steps[j]
           const minBarIdx = Math.max(0, at - within + 1)
           let matchedIdx = -1
+          let sawUnknown = false
           for (let cursor = at; cursor >= minBarIdx; cursor--) {
             const backOffset = n - 1 - cursor
-            if (evalNodeAt(stepExpr, backOffset, evalSide, false)) {
+            const r = evalNodeAt(stepExpr, backOffset, evalSide, false)
+            if (r === true) {
               matchedIdx = cursor
               break
             }
+            if (r === null) sawUnknown = true
           }
           if (matchedIdx < 0) {
-            if (recordTrace) details.push(`sequence[step=${j + 1}/${steps.length}] 未在 ${within} 根内命中 -> false`)
-            return false
+            if (recordTrace) {
+              details.push(`sequence[step=${j + 1}/${steps.length}] 未在 ${within} 根内命中 -> ${sawUnknown ? 'null' : 'false'}`)
+            }
+            return sawUnknown ? null : false
           }
           at = matchedIdx - 1
         }
         if (recordTrace) details.push(`sequence(${steps.length} steps) 严格时序命中 -> true`)
       }
-      return true
+      return combined
     }
 
-    if ('not' in nd && nd.not) return !evalNodeAt(nd.not as HookExpr, barBackFromTail, evalSide, recordTrace)
+    if ('not' in nd && nd.not) {
+      const inner = evalNodeAt(nd.not as HookExpr, barBackFromTail, evalSide, recordTrace)
+      return inner === null ? null : !inner
+    }
 
     if (typeof nd.smc === 'string') {
       const n = input.closedBars.length
       if (n === 0) {
-        if (recordTrace) details.push(`smc(${nd.smc}): 无收盘K线 -> false`)
-        return false
+        if (recordTrace) details.push(`smc(${nd.smc}): 无收盘K线 -> null`)
+        return null
       }
       const targetIdx = n - 1 - barBackFromTail
-      if (targetIdx < 0) return false
+      if (targetIdx < 0) return null
       const smc = ensureSmc()
       const within = readWithin(nd, 3, 200)
       const minIdx = Math.max(0, targetIdx - within + 1)
@@ -870,35 +950,47 @@ export function evaluateHookExpr(
     if (within <= 1) {
       return evalSingleLeafAt(nd, barBackFromTail, evalSide, recordTrace)
     }
+    let sawUnknown = false
     for (let w = 0; w < within; w++) {
-      if (evalSingleLeafAt(nd, barBackFromTail + w, evalSide, w === 0 && recordTrace)) return true
+      const r = evalSingleLeafAt(nd, barBackFromTail + w, evalSide, w === 0 && recordTrace)
+      if (r === true) return true
+      if (r === null) sawUnknown = true
     }
-    return false
+    return sawUnknown ? null : false
   }
 
   const lastFrame = ctx.researchFrames?.at(-1)
-  const pendingCapitalData = Boolean(
-    exprNeedsCapitalData(validated) &&
-      lastFrame &&
-      (lastFrame.values.oi == null || lastFrame.values.ratio == null || lastFrame.values.funding == null),
-  )
+  const lastClosedBar = input.closedBars.at(-1)
+  const capDeps = analyzeCapitalDeps(validated)
+  let pendingCapitalData = false
+  if (lastFrame && lastClosedBar && (capDeps.needsMetrics || capDeps.needsFunding)) {
+    const expectedMetricTs = Math.floor((lastClosedBar.end + 1) / 300_000) * 300_000 - 300_000
+    const metricTs = typeof lastFrame.values.metricsTime === 'number' ? lastFrame.values.metricsTime : -Infinity
+    const missingMetrics =
+      capDeps.needsMetrics &&
+      (metricTs < expectedMetricTs ||
+        (capDeps.needsOiChange && lastFrame.values.oi == null) ||
+        (capDeps.needsRatio && lastFrame.values.ratio == null))
+    const missingFunding = capDeps.needsFunding && lastFrame.values.funding == null
+    pendingCapitalData = Boolean(missingMetrics || missingFunding)
+  }
 
   const requestedSide = rootDict.side as 'long' | 'short' | 'both' | undefined
   if (requestedSide === 'long' || requestedSide === 'short') {
-    const hit = evalNodeAt(validated, 0, requestedSide, true)
+    const hit = evalNodeAt(validated, 0, requestedSide, true) === true
     return { hit, details, pendingCapitalData }
   }
   if (requestedSide === 'both' || treeUsesDirectionalSignals(validated)) {
-    const longHit = evalNodeAt(validated, 0, 'long', true)
+    const longHit = evalNodeAt(validated, 0, 'long', true) === true
     if (longHit) {
       details.push('directional(long) -> true')
       return { hit: true, details, pendingCapitalData }
     }
-    const shortHit = evalNodeAt(validated, 0, 'short', true)
+    const shortHit = evalNodeAt(validated, 0, 'short', true) === true
     if (shortHit) details.push('directional(short) -> true')
     return { hit: shortHit, details, pendingCapitalData }
   }
 
-  const hit = evalNodeAt(validated, 0, undefined, true)
+  const hit = evalNodeAt(validated, 0, undefined, true) === true
   return { hit, details, pendingCapitalData }
 }

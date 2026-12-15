@@ -58,6 +58,8 @@ export function parseUmStreamOrderEvent(e: Dict, accountKey: string): UmOrderEve
       realizedPnl: String(o.rp ?? '0'),
       feeUsdt: o.N === 'USDT' ? String(o.n ?? '0') : '0',
       eventTime: Number(e.T ?? e.E ?? Date.now()),
+      ...(o.t != null && Number(o.t) > 0 ? { tradeId: String(o.t) } : {}),
+      ...(o.x != null ? { executionType: String(o.x) } : {}),
     }
   }
   if (e.e === 'ALGO_UPDATE' && e.o && typeof e.o === 'object') {

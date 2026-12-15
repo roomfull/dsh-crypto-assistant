@@ -525,7 +525,19 @@ export class Assistant {
         }
       }
       case 'quantConfig': {
+        // R5-09: Emergency pause MUST take effect at 0ms synchronously — NEVER queue behind an in-flight ensureLeverage mutex!
+        if (v.paused === true) {
+          this.risk.setPaused(true)
+        }
         const outerCur = this.risk.config
+        const isModeChange = v.mode !== undefined && v.mode !== outerCur.mode
+        if (!isModeChange) {
+          return this.risk.updateFromPanel(v, {
+            connected: this.api.ready,
+            uid: this.store.uid(this.api.account),
+          })
+        }
+
         const lockKey =
           outerCur.mode === 'live'
             ? 'live:uid:' + (outerCur.boundLiveUid || this.store.uid(this.api.account) || 'unbound')
@@ -535,8 +547,8 @@ export class Assistant {
                 ? 'live:uid:' + (outerCur.boundLiveUid || this.store.uid(this.api.account) || 'unbound')
                 : 'paper:default'
 
-        // P0-2a: Serialize mode-switch inspection & commit against openPlan/addPlan/modifyProtection via risk.mutex
-        // so another concurrent DSH session cannot open a position inside an async getAccountSnapshot window!
+        // P0-2a & R5-17: Serialize mode-switch inspection & commit against openPlan/addPlan/modifyProtection via risk.mutex,
+        // and compute unfinished plan counts AFTER async getAccountSnapshot resolves so late-fill revivals during snapshot are caught!
         return this.risk.mutex.run(lockKey, async () => {
           const cur = this.risk.config
           if (v.mode !== undefined && v.mode !== cur.mode && (cur.mode === 'live' || cur.mode === 'paper')) {
@@ -544,41 +556,38 @@ export class Assistant {
               cur.mode === 'live'
                 ? 'live:uid:' + (cur.boundLiveUid || this.store.uid(this.api.account) || 'unbound')
                 : 'paper:default'
-            const counts = { ...this.plans.getUnfinishedPlanSummary(cur.mode, curAccountKey) }
-
-            // P0-4 & Aligned A2: Also inspect actual exchange/paper open orders for residual dsh* autonomous orders!
             const port = cur.mode === 'paper' ? this.paperUm : this.api.ready ? this.liveUm : null
-            if (port) {
-              const snap = await port.getAccountSnapshot(undefined, { includeDailyPnl: false }).catch(() => null)
-              if (snap) {
-                const activePlans = this.plans.listPlans({ env: cur.mode, accountKey: curAccountKey, activeOnly: true })
-                const trackedCids = new Set<string>()
-                for (const ap of activePlans) {
-                  if (ap.entryClientId) trackedCids.add(ap.entryClientId)
-                  if (ap.slClientId) trackedCids.add(ap.slClientId)
-                  if (ap.tpClientId) trackedCids.add(ap.tpClientId)
-                  if (ap.closeClientId) trackedCids.add(ap.closeClientId)
-                }
-                let orphanNormal = 0
-                let orphanAlgo = 0
-                for (const o of snap.openOrders) {
-                  const cid = String(o.clientOrderId || '')
-                  if (/^dsh/i.test(cid) && !trackedCids.has(cid)) orphanNormal++
-                }
-                for (const ao of snap.openAlgoOrders) {
-                  const cid = String(ao.clientOrderId || '')
-                  if (/^dsh/i.test(cid) && !trackedCids.has(cid)) orphanAlgo++
-                }
-                if (orphanNormal > 0 || orphanAlgo > 0) {
-                  counts.unfilledEntryOrders += orphanNormal
-                  counts.activeStopOrders += orphanAlgo
-                  counts.total += orphanNormal + orphanAlgo
-                }
+            const snap = port ? await port.getAccountSnapshot(undefined, { includeDailyPnl: false }).catch(() => null) : null
+
+            // R5-17: Re-evaluate local unfinished plans AFTER awaiting snapshot!
+            const counts = { ...this.plans.getUnfinishedPlanSummary(cur.mode, curAccountKey) }
+            if (snap) {
+              const activePlans = this.plans.listPlans({ env: cur.mode, accountKey: curAccountKey, activeOnly: true })
+              const trackedCids = new Set<string>()
+              for (const ap of activePlans) {
+                if (ap.entryClientId) trackedCids.add(ap.entryClientId)
+                if (ap.slClientId) trackedCids.add(ap.slClientId)
+                if (ap.tpClientId) trackedCids.add(ap.tpClientId)
+                if (ap.closeClientId) trackedCids.add(ap.closeClientId)
+              }
+              let orphanNormal = 0
+              let orphanAlgo = 0
+              for (const o of snap.openOrders) {
+                const cid = String(o.clientOrderId || '')
+                if (/^dsh/i.test(cid) && !trackedCids.has(cid)) orphanNormal++
+              }
+              for (const ao of snap.openAlgoOrders) {
+                const cid = String(ao.clientOrderId || '')
+                if (/^dsh/i.test(cid) && !trackedCids.has(cid)) orphanAlgo++
+              }
+              if (orphanNormal > 0 || orphanAlgo > 0) {
+                counts.unfilledEntryOrders += orphanNormal
+                counts.activeStopOrders += orphanAlgo
+                counts.total += orphanNormal + orphanAlgo
               }
             }
 
             if (counts.total > 0) {
-              // P0-4 (Aligned A1 & A2): Strong mode-switch block — never auto-close or auto-cancel user positions/orders!
               return {
                 blockedByActivePlans: true,
                 env: cur.mode,
