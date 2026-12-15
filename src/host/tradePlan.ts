@@ -1347,7 +1347,12 @@ export class TradePlanManager {
       port.getAccountSnapshot(undefined, { includeDailyPnl: false }).catch(() => null),
       port.getMarketQuote(targetSymbol).catch(() => null),
     ])
-    const hasFreshQuote = Boolean(quote && quote.markPrice > 0)
+    const nowMs = Date.now()
+    const quoteAgeMs =
+      quote && Number.isFinite(quote.quoteTs) && quote.quoteTs > 0
+        ? Math.max(0, nowMs - quote.quoteTs)
+        : Number.POSITIVE_INFINITY
+    const hasFreshQuote = Boolean(quote && quote.markPrice > 0 && quoteAgeMs < 10_000)
     const liveMarkPrice = hasFreshQuote ? quote!.markPrice : fallbackMarkPrice
     const localActivePlans = this.listPlans({ env: port.env, accountKey: envKey, activeOnly: true, limit: 200 })
     if (!snap) {
@@ -3847,6 +3852,11 @@ export class TradePlanManager {
       }
 
       const rulesOk = Number(quote.stepSize) > 0 && Number(quote.minQty) > 0 && quote.rulesVerified !== false
+      if (!rulesOk) {
+        p.lastError = '风控看门狗到期拟执行精准削峰，但当前缺少已验证的交易对步长或最小下单量规则，已保留现有全量止损保护并等待下一轮重试'
+        this.savePlan(p)
+        return
+      }
       const { safeQty, trimQty, flattenAll } = this.risk.computeMaxSafeOpenQty({
         side: p.side,
         currentQty: openQ.toFixed(),
@@ -3854,15 +3864,9 @@ export class TradePlanManager {
         stopLossPrice: p.stopLossPrice,
         markPrice: liveMarkPrice,
         otherSymbolExposureUsdt: otherExposureUsdt,
-        stepSize: rulesOk ? quote.stepSize : '0.001',
-        minQty: rulesOk ? quote.minQty : '0.001',
+        stepSize: quote.stepSize,
+        minQty: quote.minQty,
       })
-
-      if (!flattenAll && !rulesOk) {
-        p.lastError = '风控看门狗到期拟执行精准削峰，但当前缺少已验证的交易对步长规则，保留现有止损等待下一轮重试'
-        this.savePlan(p)
-        return
-      }
 
       const trimDec = Decimal.min(actualHeldQ, new Decimal(trimQty || '0'))
       if (trimDec.lte(0)) {

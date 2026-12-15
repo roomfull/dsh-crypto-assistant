@@ -534,3 +534,87 @@ test('[R8-Checklist-All7] 运行中改 0s 阻断在途减仓、行情上涨超�
   assert.equal(outboxRows[0]?.sessionId, 'sess-ai-777')
   assert.equal(outboxRows[0]?.status, 'delivered')
 })
+
+test('[R9-FailSafe-03-04] 看门狗在交易规则未核实（即使触发全平分支）或行情报价过期 1 小时时，均保留原止损暂停自动减仓，待恢复后再执行', async (t) => {
+  // Case 03: Unverified minQty / rulesVerified=false under severe breach (where default 0.001 would trigger flattenAll=true)
+  // MUST NOT sell 0.020 BTC; keeps 0.020 STOP_MARKET intact until authentic rules recover!
+  const ctx03 = setupR8Harness(t, { aiDecisionTimeoutSec: 60 })
+  const late03 = await makeTimedOutPlan(ctx03, tightLong)
+  const act03 = await ctx03.plans.openPlan(tightLong)
+  await late03.deliver() // 0.020 held
+  // Lower symbol exposure cap to 50 USDT so safeQty < 0.001 (would have triggered flattenAll=true if default '0.001' were used!)
+  ctx03.risk.updateFromPanel({ maxSymbolExposureUsdt: 50 }, { connected: false })
+  await ctx03.plans.reconcileActiveEnv() // triggers passive breach
+
+  let rulesHealthy = false
+  ctx03.paper.setQuoteProvider((symbol) => ({
+    symbol,
+    markPrice: 95000,
+    bidPrice: 94999,
+    askPrice: 95001,
+    lastPrice: 95000,
+    quoteTs: Date.now(),
+    stepSize: rulesHealthy ? '0.001' : '0',
+    tickSize: '0.1',
+    minQty: rulesHealthy ? '0.001' : '0',
+    minNotional: 5,
+    rulesVerified: rulesHealthy,
+  }))
+  // Manually arm expired watchdog deadline to test enforceExpiredRiskWatchdog directly under unverified rules:
+  ctx03.store.db.prepare('UPDATE quant_plans SET risk_decision_deadline_at=1 WHERE plan_id=?').run(act03.planId)
+
+  await ctx03.plans.tick(Date.now() + 61_000)
+  const snap03Paused = await ctx03.paper.getAccountSnapshot()
+  assert.equal(snap03Paused.positions[0]?.qty, '0.02', 'Case 03: MUST NOT sell or flatten 0.020 BTC when lot rules are unverified')
+  assert.equal(
+    snap03Paused.openAlgoOrders.filter((o) => o.type === 'STOP_MARKET' && o.origQty === '0.02').length,
+    1,
+    'Case 03: Full 0.020 STOP_MARKET must remain intact',
+  )
+
+  // Once authentic rules recover (and cap set to 955 -> safeQty = 0.010), next tick trims ONLY excess 0.010!
+  rulesHealthy = true
+  ctx03.risk.updateFromPanel({ maxSymbolExposureUsdt: 955 }, { connected: false })
+  await ctx03.plans.tick(Date.now() + 75_000)
+  const snap03Recovered = await ctx03.paper.getAccountSnapshot()
+  assert.equal(snap03Recovered.positions[0]?.qty, '0.01')
+  assert.equal(ctx03.plans.getPlan(act03.planId)?.slCoveredQty, '0.01')
+
+  // Case 04: Quote expired by 1 hour (quoteTs = Date.now() - 3_600_000) -> MUST NOT sell 0.010 BTC; keeps 0.020 STOP_MARKET intact!
+  const ctx04 = setupR8Harness(t, { aiDecisionTimeoutSec: 60 })
+  ctx04.risk.updateFromPanel({ maxSymbolExposureUsdt: 955 }, { connected: false })
+  const late04 = await makeTimedOutPlan(ctx04, tightLong)
+  const act04 = await ctx04.plans.openPlan(tightLong)
+  await late04.deliver() // 0.020 held, 60s watchdog armed!
+
+  let quoteFresh = false
+  ctx04.paper.setQuoteProvider((symbol) => ({
+    symbol,
+    markPrice: 95000,
+    bidPrice: 94999,
+    askPrice: 95001,
+    lastPrice: 95000,
+    quoteTs: quoteFresh ? Date.now() : Date.now() - 3_600_000, // 1 hour expired!
+    stepSize: '0.001',
+    tickSize: '0.1',
+    minQty: '0.001',
+    minNotional: 5,
+    rulesVerified: true,
+  }))
+
+  await ctx04.plans.tick(Date.now() + 61_000)
+  const snap04Paused = await ctx04.paper.getAccountSnapshot()
+  assert.equal(snap04Paused.positions[0]?.qty, '0.02', 'Case 04: MUST NOT sell 0.010 BTC on a 1-hour stale quote')
+  assert.equal(
+    snap04Paused.openAlgoOrders.filter((o) => o.type === 'STOP_MARKET' && o.origQty === '0.02').length,
+    1,
+    'Case 04: Full 0.020 STOP_MARKET must remain intact while quote is stale',
+  )
+
+  // Once fresh quote (<10s) recovers, next tick trims excess 0.010 down to 0.010!
+  quoteFresh = true
+  await ctx04.plans.tick(Date.now() + 75_000)
+  const snap04Recovered = await ctx04.paper.getAccountSnapshot()
+  assert.equal(snap04Recovered.positions[0]?.qty, '0.01')
+  assert.equal(ctx04.plans.getPlan(act04.planId)?.slCoveredQty, '0.01')
+})
