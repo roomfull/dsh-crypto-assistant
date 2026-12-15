@@ -6,6 +6,7 @@ import type { TradePlanManager, PlanWakeNotice } from './tradePlan'
 import type { UmExecutionPort, UmOrderEvent } from './autoGateway'
 import type { WorkspaceMirror } from './workspaceMirror'
 import {
+  analyzeCapitalDeps,
   evaluateHookExpr,
   exprNeedsCapitalData,
   exprNeedsHigherBars,
@@ -447,45 +448,62 @@ export class HookEngine {
           }
         }
       }
-      // Aligned A1: On-demand cached 5m derivatives metrics (OI change + long/short ratio) & settled fundingRate series
-      // so live Hook `score`, `oi`, `ratio`, and `funding` use the EXACT same data & formula as strategy_backtest!
+      // Aligned A1 & R6-16: On-demand cached 5m derivatives metrics (OI + long/short ratio) & settled fundingRate series
+      // fetched selectively by actual expression dependencies and merged over timestamp UNION so an OI outage never drops ratio!
       if (exprForHigher && exprNeedsCapitalData(exprForHigher)) {
+        const capDeps = analyzeCapitalDeps(exprForHigher)
         const encSym = encodeURIComponent(symbol)
         const lastEnd = closedBars.at(-1)?.end ?? 0
         const derivTtl = lastEnd > 0 && now - lastEnd < 90_000 ? 10_000 : 60_000
         const fundingTtl = lastEnd > 0 && now - lastEnd < 90_000 ? 15_000 : 300_000
+        const needOiEndpoint = capDeps.needsMetrics && (capDeps.needsOiChange || !capDeps.needsRatio)
+        const needRatioEndpoint = capDeps.needsMetrics && (capDeps.needsRatio || !capDeps.needsOiChange)
         const [oiRaw, ratioRaw, fundingRaw] = await Promise.all([
-          this.feeds
-            .get(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${encSym}&period=5m&limit=60`, derivTtl, true)
-            .catch(() => null),
-          this.feeds
-            .get(
-              `https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${encSym}&period=5m&limit=60`,
-              derivTtl,
-              true,
-            )
-            .catch(() => null),
-          this.feeds
-            .get(`https://fapi.binance.com/fapi/v1/fundingRate?symbol=${encSym}&limit=10`, fundingTtl, true)
-            .catch(() => null),
+          needOiEndpoint
+            ? this.feeds
+                .get(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${encSym}&period=5m&limit=60`, derivTtl, true)
+                .catch(() => null)
+            : Promise.resolve(null),
+          needRatioEndpoint
+            ? this.feeds
+                .get(
+                  `https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${encSym}&period=5m&limit=60`,
+                  derivTtl,
+                  true,
+                )
+                .catch(() => null)
+            : Promise.resolve(null),
+          capDeps.needsFunding
+            ? this.feeds
+                .get(`https://fapi.binance.com/fapi/v1/fundingRate?symbol=${encSym}&limit=10`, fundingTtl, true)
+                .catch(() => null)
+            : Promise.resolve(null),
         ])
-        if (Array.isArray(oiRaw) && Array.isArray(ratioRaw)) {
-          const ratioMap = new Map<number, number>()
-          for (const r of ratioRaw) {
-            const ts = Number(r?.timestamp)
-            const val = Number(r?.longShortRatio)
-            if (Number.isFinite(ts) && Number.isFinite(val) && val > 0) ratioMap.set(ts, val)
-          }
-          const joined: Metric[] = []
-          for (const r of oiRaw) {
-            const ts = Number(r?.timestamp)
-            const oiVal = Number(r?.sumOpenInterest)
-            const rat = ratioMap.get(ts)
-            if (Number.isFinite(ts) && Number.isFinite(oiVal) && oiVal >= 0 && rat != null) {
-              joined.push({ ts, oi: oiVal, ratio: rat })
+        if (Array.isArray(oiRaw) || Array.isArray(ratioRaw)) {
+          const byTs = new Map<number, Metric>()
+          if (Array.isArray(oiRaw)) {
+            for (const r of oiRaw) {
+              const ts = Number(r?.timestamp)
+              const oiVal = Number(r?.sumOpenInterest)
+              if (Number.isFinite(ts) && Number.isFinite(oiVal) && oiVal >= 0) {
+                const cur = byTs.get(ts) ?? { ts, oi: null, ratio: null }
+                cur.oi = oiVal
+                byTs.set(ts, cur)
+              }
             }
           }
-          joined.sort((a, b) => a.ts - b.ts)
+          if (Array.isArray(ratioRaw)) {
+            for (const r of ratioRaw) {
+              const ts = Number(r?.timestamp)
+              const val = Number(r?.longShortRatio)
+              if (Number.isFinite(ts) && Number.isFinite(val) && val > 0) {
+                const cur = byTs.get(ts) ?? { ts, oi: null, ratio: null }
+                cur.ratio = val
+                byTs.set(ts, cur)
+              }
+            }
+          }
+          const joined = Array.from(byTs.values()).sort((a, b) => a.ts - b.ts)
           if (joined.length > 0) metrics = joined
         }
         if (Array.isArray(fundingRaw)) {

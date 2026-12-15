@@ -90,6 +90,7 @@ export type UmMarketQuote = {
   tickSize: string
   minQty: string
   minNotional: number
+  rulesVerified?: boolean
 }
 
 export type UmAccountSnapshot = {
@@ -183,7 +184,10 @@ const REALIZED_INCOME_TYPES = new Set([
  */
 export class LiveUmGateway implements UmExecutionPort {
   readonly env = 'live' as const
-  private rulesCache = new Map<string, { until: number; stepSize: string; tickSize: string; minQty: string; minNotional: number }>()
+  private rulesCache = new Map<
+    string,
+    { until: number; stepSize: string; tickSize: string; minQty: string; minNotional: number; rulesVerified?: boolean }
+  >()
   private incomeCache: { key: string; until: number; value: number } | null = null
 
   constructor(
@@ -235,12 +239,14 @@ export class LiveUmGateway implements UmExecutionPort {
     const lot = filters.find((f) => f.filterType === 'LOT_SIZE')
     const priceF = filters.find((f) => f.filterType === 'PRICE_FILTER')
     const notionalF = filters.find((f) => f.filterType === 'MIN_NOTIONAL' || f.filterType === 'NOTIONAL')
+    const hasAuthenticLot = Number(lot?.stepSize) > 0 && Number(lot?.minQty) > 0
     const entry = {
-      until: now + 600_000,
-      stepSize: String(lot?.stepSize || '0.001'),
-      minQty: String(lot?.minQty || lot?.stepSize || '0.001'),
+      until: now + (hasAuthenticLot ? 600_000 : 5_000),
+      stepSize: hasAuthenticLot ? String(lot!.stepSize) : String(lot?.stepSize || '0.001'),
+      minQty: hasAuthenticLot ? String(lot!.minQty) : '0',
       tickSize: String(priceF?.tickSize || '0.1'),
       minNotional: Number(notionalF?.notional ?? notionalF?.minNotional ?? 5),
+      rulesVerified: hasAuthenticLot,
     }
     this.rulesCache.set(sym, entry)
     return entry
@@ -320,6 +326,7 @@ export class LiveUmGateway implements UmExecutionPort {
       tickSize: rules.tickSize,
       minQty: rules.minQty,
       minNotional: rules.minNotional,
+      rulesVerified: rules.rulesVerified,
     }
   }
 

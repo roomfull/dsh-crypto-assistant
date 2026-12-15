@@ -161,7 +161,7 @@ export function structure(bars: Bar[], config?: Partial<SmcOptions>, now = Date.
   for (const b of bars) if (b.end < now) smc.step(b)
   return smc.view()
 }
-export type Metric = { ts: number; oi: number; ratio: number }
+export type Metric = { ts: number; oi?: number | null; ratio?: number | null }
 export type Funding = { ts: number; rate: number; mark?: number; proxy?: number; hours?: number }
 export function fundingExpiry(f: Funding) {
   // Allow up to one second of early settlement jitter only when calculating expiry.
@@ -329,14 +329,16 @@ export class Engine {
       f = funding[this.fi - 1]
     const fresh = o && b.end - o.ts < 600000
     this.s.step(b)
+    const hasOi = Boolean(fresh && valid(o?.oi) && o!.oi >= 0)
+    const hasPrevOi = Boolean(valid(before?.oi) && before!.oi > 0)
     const values: Dict = {
       ...this.tech.update(b),
       trend: this.s.direction,
       higher: this.h.ma ?? null,
       higherEnd: higher[this.hi - 1]?.end,
-      oi: fresh && before?.oi && o.ts - before.ts === 300000 ? (o.oi / before.oi - 1) * 100 : null,
-      oiValue: fresh ? o.oi : null,
-      ratio: fresh ? o.ratio : null,
+      oi: hasOi && hasPrevOi && o.ts - before!.ts === 300000 ? (o.oi! / before!.oi! - 1) * 100 : null,
+      oiValue: hasOi ? o.oi! : null,
+      ratio: fresh && valid(o?.ratio) ? o.ratio! : null,
       metricsTime: o?.ts,
       funding: f && b.end <= fundingExpiry(f) ? f.rate * 100 : null,
       fundingTime: f?.ts,

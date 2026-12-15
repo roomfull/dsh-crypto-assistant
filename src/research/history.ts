@@ -110,7 +110,15 @@ function sanitizePoint(p: Point): Point | null {
     if (!Number.isFinite(p.rate) || (p.hours != null && (!Number.isFinite(p.hours) || p.hours < 0))) return null
     return p
   }
-  if (!Number.isFinite(p.oi) || p.oi < 0 || !Number.isFinite(p.ratio) || p.ratio <= 0) return null
+  if (
+    typeof p.oi !== 'number' ||
+    !Number.isFinite(p.oi) ||
+    p.oi < 0 ||
+    typeof p.ratio !== 'number' ||
+    !Number.isFinite(p.ratio) ||
+    p.ratio <= 0
+  )
+    return null
   return p
 }
 
