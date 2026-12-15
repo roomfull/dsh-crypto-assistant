@@ -109,7 +109,7 @@ export interface UmExecutionPort {
   readonly env: 'paper' | 'live'
   accountKey(): string
   getMarketQuote(symbol: string): Promise<UmMarketQuote>
-  getAccountSnapshot(symbol?: string): Promise<UmAccountSnapshot>
+  getAccountSnapshot(symbol?: string, opts?: { includeDailyPnl?: boolean }): Promise<UmAccountSnapshot>
   getSymbolLeverage(symbol: string): Promise<number>
   ensureLeverage(symbol: string, leverage: number): Promise<number>
   placeEntryOrder(req: {
@@ -335,8 +335,8 @@ export class LiveUmGateway implements UmExecutionPort {
       type: String(r.type ?? r.orderType ?? ''),
       status: String(r.algoStatus ?? r.status ?? r.orderStatus ?? 'NEW').toUpperCase(),
       origQty: String(r.quantity ?? r.origQty ?? '0'),
-      executedQty: String(r.executedQty ?? '0'),
-      avgPrice: String(r.avgPrice ?? '0'),
+      executedQty: String(algo ? (r.actualQty ?? r.executedQty ?? '0') : (r.executedQty ?? '0')),
+      avgPrice: String(algo ? (r.actualPrice ?? r.avgPrice ?? '0') : (r.avgPrice ?? '0')),
       price: String(r.price ?? '0'),
       stopPrice: String(r.triggerPrice ?? r.stopPrice ?? '0'),
       reduceOnly:
@@ -438,12 +438,15 @@ export class LiveUmGateway implements UmExecutionPort {
   }
 
   /**
-   * Fail-closed account, position mode, open-order, and real daily income snapshot (P0-2 & P1-2).
+   * Fail-closed account, position mode, open-order, and real daily income snapshot (P0-2, P0-5b & P1-2).
+   * When `opts?.includeDailyPnl === false` (used strictly for existing position protection & reconciliation),
+   * skips `getIncomeHistory` so temporary income-endpoint throttling never blocks re-attaching stop-losses.
    */
-  async getAccountSnapshot(symbol?: string): Promise<UmAccountSnapshot> {
+  async getAccountSnapshot(symbol?: string, opts?: { includeDailyPnl?: boolean }): Promise<UmAccountSnapshot> {
     const { uid } = this.assertAuthorized(false)
     const sym = symbol ? symbol.trim().toUpperCase() : undefined
     const symArgs = sym ? { symbol: sym } : {}
+    const includeDailyPnl = opts?.includeDailyPnl !== false
 
     const [modeRes, balancesRes, posRes, openRes, algoRes, realizedTodayUsdt] = await Promise.all([
       this.api.read('futures_usds.getCurrentPositionMode', {}, 6000),
@@ -453,7 +456,7 @@ export class LiveUmGateway implements UmExecutionPort {
       this.api.catalog.entries.has('futures_usds.currentAllAlgoOpenOrders')
         ? this.api.read('futures_usds.currentAllAlgoOpenOrders', symArgs, 6000)
         : Promise.resolve([]),
-      this.fetchExchangeDailyRealizedUsdt(uid),
+      includeDailyPnl ? this.fetchExchangeDailyRealizedUsdt(uid) : Promise.resolve(0),
     ])
 
     check(
@@ -639,7 +642,14 @@ export class LiveUmGateway implements UmExecutionPort {
       const r = await this.api.read('futures_usds.queryOrder', qArgs, 6000)
       return r ? this.normalizeOrder(r, false) : null
     } catch (e) {
-      if (e instanceof ExchangeError && e.definite) return null
+      // P0-7e: Only treat genuine "order not found" exchange codes (-2013, -2011) as null;
+      // auth/permission/signature errors (-2015, -1022, etc.) MUST throw so we never misdiagnose a live SL as missing!
+      if (e instanceof ExchangeError && e.definite) {
+        const code = String(e.code || '')
+        if (code === '-2013' || code === '-2011' || /order does not exist|unknown order/i.test(e.message)) {
+          return null
+        }
+      }
       throw e
     }
   }

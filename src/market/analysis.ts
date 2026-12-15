@@ -6,6 +6,7 @@ export interface Bar extends Candle {
   end: number
   quote?: number
   buy?: number
+  forming?: boolean
 }
 export function mergeBars(...sets: Bar[][]): Bar[] {
   const byTime = new Map<number, Bar>()
@@ -31,7 +32,7 @@ export function parseBars(raw: any[]): Bar[] {
   )
 }
 export function analysis(bars: Bar[], now = Date.now()) {
-  const closed = bars.filter((b) => b.end < now)
+  const closed = bars.filter((b) => b.end < now && !b.forming)
   const series: SeriesSpec[] = computeIndicators(closed, {
     ...DEFAULT_INDICATORS,
     rsi: 14,

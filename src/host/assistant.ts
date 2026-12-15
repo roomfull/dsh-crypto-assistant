@@ -34,6 +34,110 @@ const labels: Dict = {
   positions: '持仓',
 }
 
+export function tradePlanSchema() {
+  return {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: [
+          'status',
+          'open',
+          'add',
+          'modify_protection',
+          'close',
+          'cancel_close',
+          'cancel',
+          'reconcile',
+          'list',
+          'log_decision',
+          'log_experiment',
+          'list_decisions',
+          'list_experiments',
+        ],
+      },
+      planId: { type: 'string' },
+      symbol: { type: 'string', description: '完整 U 本位交易对，如 BTCUSDT' },
+      side: { type: 'string', enum: ['LONG', 'SHORT'] },
+      entryType: { type: 'string', enum: ['LIMIT', 'MARKET'] },
+      entryPrice: { type: 'number' },
+      quantity: { type: ['number', 'string'] },
+      quoteUsdt: { type: 'number', description: '按名义金额 USDT 换算数量' },
+      marginUsdt: { type: 'number', description: '按初始保证金 USDT 换算数量' },
+      riskUsdt: { type: 'number', description: '按单笔固定止损金额 USDT 换算数量' },
+      closePct: { type: 'number', description: 'close 时可选分批减仓比例 (0, 100]，省略则全平当前剩余持仓' },
+      leverage: { type: 'integer' },
+      stopLossPrice: { type: 'number', description: 'open 时强制必填的止损触发价（标记价）' },
+      takeProfitPrice: { type: 'number', description: '可选止盈触发价（标记价）' },
+      type: { type: 'string', enum: ['MARKET', 'LIMIT'], description: 'close 主动平仓时的委托类型，默认 MARKET' },
+      closeType: { type: 'string', enum: ['MARKET', 'LIMIT'] },
+      price: { type: 'number', description: 'close 使用 LIMIT 限价平仓时的委托价' },
+      closePrice: { type: 'number' },
+      timeInForce: { type: 'string', enum: ['GTC', 'IOC', 'FOK', 'GTX'] },
+      unfilledTimeoutSec: { type: 'integer', description: '限价入场超时自动撤单秒数，默认 1800' },
+      wakeOnFill: { type: 'boolean', description: '成交且本地挂妥止损后是否唤醒会话，默认 true' },
+      strategyId: { type: 'string' },
+      strategyVersion: { type: 'string' },
+      thesis: { type: 'string', description: '入场依据与认错失效条件' },
+      decision: {
+        type: 'string',
+        enum: ['skip', 'watch', 'cancel_plan', 'early_exit', 'note', 'add', 'partial_close'],
+      },
+      reason: { type: 'string' },
+      marketSnapshot: { type: 'object', additionalProperties: true },
+      candidateVersion: { type: 'string' },
+      baseVersion: { type: 'string' },
+      hypothesis: { type: 'string' },
+      inSampleMetrics: { type: 'object', additionalProperties: true },
+      outOfSampleMetrics: { type: 'object', additionalProperties: true },
+      paperMetrics: { type: 'object', additionalProperties: true },
+      verdict: { type: 'string' },
+      notes: { type: 'string' },
+      afterSeq: { type: 'integer' },
+      closedAfter: { type: 'integer', description: 'list 时按平仓时间戳 closedAt > closedAfter 增量筛选复盘样本' },
+      closedAfterPlanId: {
+        type: 'string',
+        description: 'list 时与 closedAfter 配合用于同毫秒结清计划的确定性复盘分页游标',
+      },
+      activeOnly: { type: 'boolean' },
+      limit: { type: 'integer' },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  }
+}
+
+export function hookManageSchema() {
+  return {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: ['create', 'list', 'get', 'pause', 'resume', 'remove', 'dry_run'] },
+      id: { type: 'string' },
+      kind: { type: 'string', enum: ['order', 'price', 'indicator', 'dsl'] },
+      symbol: { type: 'string' },
+      interval: { type: 'string' },
+      priority: { type: 'string', enum: ['CRITICAL', 'TRADE', 'SIGNAL', 'RESEARCH'] },
+      onBarClose: { type: 'boolean' },
+      once: { type: 'boolean' },
+      cooldownSec: { type: 'number' },
+      expiresInSec: { type: 'number' },
+      prompt: { type: 'string', description: '唤醒会话时附带的行动备忘指令' },
+      spec: {
+        anyOf: [
+          { type: 'object', additionalProperties: true },
+          { type: 'array', items: { type: 'object', additionalProperties: true } },
+        ],
+        description: '触发条件结构：支持对象（如 { all: [...] }）或直接传入顶层规则数组 Rule[]',
+      },
+      status: { type: 'string' },
+      sessionId: { type: 'string' },
+      allEnvs: { type: 'boolean' },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  }
+}
+
 export class Assistant {
   store = new Store()
   pages = new ResultPages(this.store)
@@ -240,10 +344,14 @@ export class Assistant {
       }
       case 'open':
         return this.plans.openPlan(v, meta)
+      case 'add':
+        return this.plans.addPlan(v, meta)
       case 'modify_protection':
         return this.plans.modifyProtection(v)
       case 'close':
         return this.plans.closePlan(v)
+      case 'cancel_close':
+        return this.plans.cancelCloseOrder(v)
       case 'cancel':
         return this.plans.cancelPlan(v)
       case 'reconcile':
@@ -257,6 +365,7 @@ export class Assistant {
           activeOnly: Boolean(v.activeOnly),
           symbol: v.symbol ? String(v.symbol) : undefined,
           closedAfter: v.closedAfter != null ? Number(v.closedAfter) : undefined,
+          closedAfterPlanId: v.closedAfterPlanId ? String(v.closedAfterPlanId) : undefined,
           limit: v.limit ? Number(v.limit) : 50,
         })
       }
@@ -416,72 +525,86 @@ export class Assistant {
         }
       }
       case 'quantConfig': {
-        const cur = this.risk.config
-        if (v.mode !== undefined && v.mode !== cur.mode && (cur.mode === 'live' || cur.mode === 'paper')) {
-          const curAccountKey =
-            cur.mode === 'live'
-              ? 'live:uid:' + (cur.boundLiveUid || this.store.uid(this.api.account) || 'unbound')
-              : 'paper:default'
-          const counts = { ...this.plans.getUnfinishedPlanSummary(cur.mode, curAccountKey) }
+        const outerCur = this.risk.config
+        const lockKey =
+          outerCur.mode === 'live'
+            ? 'live:uid:' + (outerCur.boundLiveUid || this.store.uid(this.api.account) || 'unbound')
+            : outerCur.mode === 'paper'
+              ? 'paper:default'
+              : v.mode === 'live'
+                ? 'live:uid:' + (outerCur.boundLiveUid || this.store.uid(this.api.account) || 'unbound')
+                : 'paper:default'
 
-          // P0-4 & Aligned A2: Also inspect actual exchange/paper open orders for residual dsh* autonomous orders!
-          const port = cur.mode === 'paper' ? this.paperUm : this.api.ready ? this.liveUm : null
-          if (port) {
-            const snap = await port.getAccountSnapshot().catch(() => null)
-            if (snap) {
-              const activePlans = this.plans.listPlans({ env: cur.mode, accountKey: curAccountKey, activeOnly: true })
-              const trackedCids = new Set<string>()
-              for (const ap of activePlans) {
-                if (ap.entryClientId) trackedCids.add(ap.entryClientId)
-                if (ap.slClientId) trackedCids.add(ap.slClientId)
-                if (ap.tpClientId) trackedCids.add(ap.tpClientId)
-                if (ap.closeClientId) trackedCids.add(ap.closeClientId)
+        // P0-2a: Serialize mode-switch inspection & commit against openPlan/addPlan/modifyProtection via risk.mutex
+        // so another concurrent DSH session cannot open a position inside an async getAccountSnapshot window!
+        return this.risk.mutex.run(lockKey, async () => {
+          const cur = this.risk.config
+          if (v.mode !== undefined && v.mode !== cur.mode && (cur.mode === 'live' || cur.mode === 'paper')) {
+            const curAccountKey =
+              cur.mode === 'live'
+                ? 'live:uid:' + (cur.boundLiveUid || this.store.uid(this.api.account) || 'unbound')
+                : 'paper:default'
+            const counts = { ...this.plans.getUnfinishedPlanSummary(cur.mode, curAccountKey) }
+
+            // P0-4 & Aligned A2: Also inspect actual exchange/paper open orders for residual dsh* autonomous orders!
+            const port = cur.mode === 'paper' ? this.paperUm : this.api.ready ? this.liveUm : null
+            if (port) {
+              const snap = await port.getAccountSnapshot(undefined, { includeDailyPnl: false }).catch(() => null)
+              if (snap) {
+                const activePlans = this.plans.listPlans({ env: cur.mode, accountKey: curAccountKey, activeOnly: true })
+                const trackedCids = new Set<string>()
+                for (const ap of activePlans) {
+                  if (ap.entryClientId) trackedCids.add(ap.entryClientId)
+                  if (ap.slClientId) trackedCids.add(ap.slClientId)
+                  if (ap.tpClientId) trackedCids.add(ap.tpClientId)
+                  if (ap.closeClientId) trackedCids.add(ap.closeClientId)
+                }
+                let orphanNormal = 0
+                let orphanAlgo = 0
+                for (const o of snap.openOrders) {
+                  const cid = String(o.clientOrderId || '')
+                  if (/^dsh/i.test(cid) && !trackedCids.has(cid)) orphanNormal++
+                }
+                for (const ao of snap.openAlgoOrders) {
+                  const cid = String(ao.clientOrderId || '')
+                  if (/^dsh/i.test(cid) && !trackedCids.has(cid)) orphanAlgo++
+                }
+                if (orphanNormal > 0 || orphanAlgo > 0) {
+                  counts.unfilledEntryOrders += orphanNormal
+                  counts.activeStopOrders += orphanAlgo
+                  counts.total += orphanNormal + orphanAlgo
+                }
               }
-              let orphanNormal = 0
-              let orphanAlgo = 0
-              for (const o of snap.openOrders) {
-                const cid = String(o.clientOrderId || '')
-                if (/^dsh/i.test(cid) && !trackedCids.has(cid)) orphanNormal++
-              }
-              for (const ao of snap.openAlgoOrders) {
-                const cid = String(ao.clientOrderId || '')
-                if (/^dsh/i.test(cid) && !trackedCids.has(cid)) orphanAlgo++
-              }
-              if (orphanNormal > 0 || orphanAlgo > 0) {
-                counts.unfilledEntryOrders += orphanNormal
-                counts.activeStopOrders += orphanAlgo
-                counts.total += orphanNormal + orphanAlgo
+            }
+
+            if (counts.total > 0) {
+              // P0-4 (Aligned A1 & A2): Strong mode-switch block — never auto-close or auto-cancel user positions/orders!
+              return {
+                blockedByActivePlans: true,
+                env: cur.mode,
+                targetMode: String(v.mode),
+                counts,
+                config: cur,
               }
             }
           }
-
-          if (counts.total > 0) {
-            // P0-4 (Aligned A1 & A2): Strong mode-switch block — never auto-close or auto-cancel user positions/orders!
-            return {
-              blockedByActivePlans: true,
-              env: cur.mode,
-              targetMode: String(v.mode),
-              counts,
-              config: cur,
-            }
+          const prevMode = cur.mode
+          const next = this.risk.updateFromPanel(v, {
+            connected: this.api.ready,
+            uid: this.store.uid(this.api.account),
+          })
+          if (next.mode !== prevMode) {
+            const nextAccKey =
+              next.mode === 'live'
+                ? 'live:uid:' + (next.boundLiveUid || 'unbound')
+                : next.mode === 'paper'
+                  ? 'paper:default'
+                  : undefined
+            this.hooks.pauseInactiveEnvOutbox(next.mode, nextAccKey)
           }
-        }
-        const prevMode = cur.mode
-        const next = this.risk.updateFromPanel(v, {
-          connected: this.api.ready,
-          uid: this.store.uid(this.api.account),
+          if (next.mode === 'live') void this.plans.reconcileActiveEnv().catch(() => {})
+          return next
         })
-        if (next.mode !== prevMode) {
-          const nextAccKey =
-            next.mode === 'live'
-              ? 'live:uid:' + (next.boundLiveUid || 'unbound')
-              : next.mode === 'paper'
-                ? 'paper:default'
-                : undefined
-          this.hooks.pauseInactiveEnvOutbox(next.mode, nextAccKey)
-        }
-        if (next.mode === 'live') void this.plans.reconcileActiveEnv().catch(() => {})
-        return next
       }
       case 'paperReset':
         return this.paperUm.reset(v.initialUsdt != null ? Number(v.initialUsdt) : undefined)

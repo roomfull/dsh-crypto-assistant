@@ -387,6 +387,8 @@ test('[Audit-3] TradePlan 状态机：部分成交止盈同步扩容、离线止
   assert.equal(afterFirst.tpCoveredQty, '0.04')
 
   positions = [{ symbol: 'BTCUSDT', side: 'LONG', qty: '0.1', entryPrice: 95000, markPrice: 95000, unrealizedPnl: 0, leverage: 3 }]
+  orders.get(p1.entryClientId)!.status = 'FILLED'
+  orders.get(p1.entryClientId)!.executedQty = '0.1'
   await plans.handleOrderEvent({
     env: 'live',
     accountKey: 'live:uid:888888',
@@ -599,7 +601,19 @@ test('[Audit-6 & 8] HookEngine planId 精确过滤、Outbox 固定 messageId 幂
   const hooks = new HookEngine(store, feeds, risk, plans, mirror, () => paper, undefined, 0)
   t.after(() => hooks.shutdown())
 
-  // Open two separate BTCUSDT LIMIT plans (planA & planB) and one MARKET LONG position for funding test
+  // Open and cancel a prior BTCUSDT LIMIT plan (planB), then open active planA (single unfinished plan per symbol/side)
+  const planB = await plans.openPlan({
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    entryType: 'LIMIT',
+    entryPrice: 97500,
+    quantity: '0.01',
+    stopLossPrice: 96500,
+    strategyId: 'audit-hook',
+    thesis: 'plan B (prior plan on same symbol)',
+  })
+  await plans.cancelPlan({ planId: planB.planId })
+
   const planA = await plans.openPlan({
     symbol: 'BTCUSDT',
     side: 'LONG',
@@ -609,16 +623,6 @@ test('[Audit-6 & 8] HookEngine planId 精确过滤、Outbox 固定 messageId 幂
     stopLossPrice: 97000,
     strategyId: 'audit-hook',
     thesis: 'plan A',
-  })
-  const planB = await plans.openPlan({
-    symbol: 'BTCUSDT',
-    side: 'LONG',
-    entryType: 'LIMIT',
-    entryPrice: 97500,
-    quantity: '0.01',
-    stopLossPrice: 96500,
-    strategyId: 'audit-hook',
-    thesis: 'plan B',
   })
 
   // Register order hook bound strictly to planA.planId
@@ -721,9 +725,8 @@ test('[Audit-6 & 8] HookEngine planId 精确过滤、Outbox 固定 messageId 幂
   assert.match(inboxNextTurn[0].content[0].text, /~102400 Tokens \/ 128000 \(80%\).*\/compact/)
   assert.equal(hooks.getSessionTokenSummary()[0]?.ratioPct, 80)
 
-  // Cancel unfilled limit plans before testing exact Paper 8h funding fee settlement
+  // Cancel unfilled limit planA before testing exact Paper 8h funding fee settlement
   await plans.cancelPlan({ planId: planA.planId })
-  await plans.cancelPlan({ planId: planB.planId })
 
   // Open 0.1 BTC MARKET LONG @ ~100,001 right before 08:00:00 UTC
   nowTs = Date.UTC(2026, 11, 14, 7, 59, 55)

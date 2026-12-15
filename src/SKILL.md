@@ -11,7 +11,7 @@
 2. **AI 自主交易与决策归档唯一受控正门（`trade_plan`，仅限 U 本位永续 `um`）**：
    - 受侧栏「交易授权模式（`手动确认` 默认关闭 / `AI 自主 · 模拟盘 Paper` / `AI 自主 · 实盘 Live`）」及本地硬风控 `RiskGuard` 总控。模拟盘与实盘底层彻底隔离，绝不跨环境回退。
    - **开仓（`action="open"`）**：必须一次性提交 `symbol`、`side`（`LONG` 或 `SHORT`）、`stopLossPrice`（强制必填）、`strategyId`、`thesis`（入场与失效依据）以及数量/金额（`quantity` / `quoteUsdt` / `marginUsdt` / `riskUsdt`）。本地程序先注册跟踪再发单，成交（含部分成交）瞬间由本地代码毫秒级自动挂设/更新交易所 `STOP_MARKET` 止损保护单，保护单失败自动紧急市价平仓兜底，无需等模型唤醒保命。
-   - **持仓保护与退出**：调整止损止盈用 `action="modify_protection"`（先挂新单后撤旧单；熔断/暂停期仅允许收紧止损）；主动平仓用 `action="close"`；仅在入场未完全成交时可用 `action="cancel"` 撤销未成交部分，严禁单方面撤销持仓中的止损保护单。
+   - **持仓管理、计划内加减仓与退出**：同一 `(symbol, side)` 仅允许 1 个未结清 `TradePlan`；持仓期间顺势加仓用 `action="add"`（受组合总止损亏损不超过 `maxRiskPerTradeUsdt` 与总敞口约束，自动重算加权均价并放大保护单）；调整止损止盈用 `action="modify_protection"`（先挂新单后撤旧单；熔断/暂停期仅允许收紧止损）；分批减仓或全平用 `action="close"`（可传 `closePct` 或 `quantity`，本地自动同步缩减剩余仓位保护单）；撤销在途限价减仓单用 `action="cancel_close"`；仅在入场/加仓挂单未完全成交时可用 `action="cancel"` 撤销未成交部分，严禁单方面撤销持仓中的止损保护单。
    - **客观决策与实验记录**：未达条件放弃交易或观望时，调用 `trade_plan(action="log_decision", decision="skip"|"watch", symbol, strategyId, reason)` 记录依据（自动绑定策略与记忆文件哈希及当前模型）；回测与模拟对照后调用 `action="log_experiment"` 归档实验结论。
 
 account_overview 和 account_orders 提供币安已登录实盘账户摘要；查询当前 AI 交易环境（Paper 或 Live）状态及剩余风控额度请用 `trade_plan(action="status")`。

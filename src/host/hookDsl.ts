@@ -520,16 +520,9 @@ function buildSeries(input: HookEvalInput, scoreModel: ScoreModel, smcOpts?: Par
     pushSeries('highestHigh20', hh20)
     pushSeries('lowestLow20', ll20)
 
-    // IV-1 & Aligned A1: Run the EXACT research Engine (with real higherBars, 5m metrics, and funding series)
-    // and read volumeRatio, ma20/50/200, rsi, atr, trend, higher, ma, change, buyRatio, oiChange, ratio, funding, and score
-    // directly from Engine frames — 100.000% mathematically identical to strategy_backtest with zero ad-hoc score rescaling!
-    const lastBarEnd = bars[n - 1].end
-    const fundingSeries: Funding[] =
-      input.funding && input.funding.length > 0
-        ? input.funding
-        : input.quote.fundingRate != null && Number.isFinite(input.quote.fundingRate)
-          ? [{ ts: Math.max(0, lastBarEnd - 60_000), rate: input.quote.fundingRate }]
-          : []
+    // IV-1 & Aligned A1: Run the EXACT research Engine (with real higherBars, 5m metrics, and settled funding series)
+    // with ZERO synthetic quote.fundingRate / quote.ratio fabrication — 100.000% identical to strategy_backtest!
+    const fundingSeries: Funding[] = input.funding && input.funding.length > 0 ? input.funding : []
     const eng = new Engine(
       {
         bars,
@@ -565,10 +558,7 @@ function buildSeries(input: HookEvalInput, scoreModel: ScoreModel, smcOpts?: Par
     )
     pushSeries('oiChange', researchFrames.map((f) => asFinite(f.values.oi)))
     pushSeries('oiValue', researchFrames.map((f) => asFinite(f.values.oiValue)))
-    pushSeries(
-      'ratio',
-      researchFrames.map((f) => asFinite(f.values.ratio) ?? (input.quote.ratio != null && Number.isFinite(input.quote.ratio) ? input.quote.ratio : null)),
-    )
+    pushSeries('ratio', researchFrames.map((f) => asFinite(f.values.ratio)))
     pushSeries('funding', researchFrames.map((f) => asFinite(f.values.funding)))
   }
 
@@ -676,7 +666,7 @@ function treeUsesDirectionalSignals(expr: unknown): boolean {
 export function evaluateHookExpr(
   expr: HookExpr | HookExpr[],
   input: HookEvalInput,
-): { hit: boolean; details: string[] } {
+): { hit: boolean; details: string[]; pendingCapitalData?: boolean } {
   const validated = validateHookExpr(expr)
   const rootDict = validated as Dict
   const smcOpts =
@@ -886,22 +876,29 @@ export function evaluateHookExpr(
     return false
   }
 
+  const lastFrame = ctx.researchFrames?.at(-1)
+  const pendingCapitalData = Boolean(
+    exprNeedsCapitalData(validated) &&
+      lastFrame &&
+      (lastFrame.values.oi == null || lastFrame.values.ratio == null || lastFrame.values.funding == null),
+  )
+
   const requestedSide = rootDict.side as 'long' | 'short' | 'both' | undefined
   if (requestedSide === 'long' || requestedSide === 'short') {
     const hit = evalNodeAt(validated, 0, requestedSide, true)
-    return { hit, details }
+    return { hit, details, pendingCapitalData }
   }
   if (requestedSide === 'both' || treeUsesDirectionalSignals(validated)) {
     const longHit = evalNodeAt(validated, 0, 'long', true)
     if (longHit) {
       details.push('directional(long) -> true')
-      return { hit: true, details }
+      return { hit: true, details, pendingCapitalData }
     }
     const shortHit = evalNodeAt(validated, 0, 'short', true)
     if (shortHit) details.push('directional(short) -> true')
-    return { hit: shortHit, details }
+    return { hit: shortHit, details, pendingCapitalData }
   }
 
   const hit = evalNodeAt(validated, 0, undefined, true)
-  return { hit, details }
+  return { hit, details, pendingCapitalData }
 }

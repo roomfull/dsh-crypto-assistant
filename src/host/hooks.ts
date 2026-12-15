@@ -367,7 +367,7 @@ export class HookEngine {
       return validateHookExpr({ field, op, value: threshold })
     }
     if (kind === 'indicator' || kind === 'dsl') {
-      const expr = spec.expr ?? spec.condition ?? spec
+      const expr = Array.isArray(spec) ? spec : (spec.expr ?? spec.condition ?? spec)
       return validateHookExpr(expr)
     }
     return null
@@ -380,9 +380,11 @@ export class HookEngine {
     interval: string,
     prevQuotePrice?: number | null,
     exprForHigher?: HookExpr | null,
+    evalNow = Date.now(),
   ): Promise<{
     evalInput: HookEvalInput
     latestClosedBarTime: number
+    latestClosedBarEnd: number
   }> {
     let quote: HookEvalInput['quote'] = {
       lastPrice: 0,
@@ -430,8 +432,8 @@ export class HookEngine {
     let funding: Funding[] | undefined = undefined
     try {
       const chart = await this.feeds.chart({ market: 'um', symbol, interval, stream: true })
-      const now = Date.now()
-      closedBars = (chart.bars || []).filter((b) => b.end < now)
+      const now = evalNow
+      closedBars = (chart.bars || []).filter((b) => b.end < now && !b.forming)
       const higherIv = exprForHigher ? exprNeedsHigherBars(exprForHigher, interval) : null
       if (higherIv) {
         if (period(higherIv) === interval) {
@@ -441,7 +443,7 @@ export class HookEngine {
             .chart({ market: 'um', symbol, interval: period(higherIv), stream: false })
             .catch(() => null)
           if (hChart?.bars) {
-            higherBars = hChart.bars.filter((b) => b.end < now)
+            higherBars = hChart.bars.filter((b) => b.end < now && !b.forming)
           }
         }
       }
@@ -449,19 +451,22 @@ export class HookEngine {
       // so live Hook `score`, `oi`, `ratio`, and `funding` use the EXACT same data & formula as strategy_backtest!
       if (exprForHigher && exprNeedsCapitalData(exprForHigher)) {
         const encSym = encodeURIComponent(symbol)
+        const lastEnd = closedBars.at(-1)?.end ?? 0
+        const derivTtl = lastEnd > 0 && now - lastEnd < 90_000 ? 10_000 : 60_000
+        const fundingTtl = lastEnd > 0 && now - lastEnd < 90_000 ? 15_000 : 300_000
         const [oiRaw, ratioRaw, fundingRaw] = await Promise.all([
           this.feeds
-            .get(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${encSym}&period=5m&limit=60`, 60_000, true)
+            .get(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${encSym}&period=5m&limit=60`, derivTtl, true)
             .catch(() => null),
           this.feeds
             .get(
               `https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${encSym}&period=5m&limit=60`,
-              60_000,
+              derivTtl,
               true,
             )
             .catch(() => null),
           this.feeds
-            .get(`https://fapi.binance.com/fapi/v1/fundingRate?symbol=${encSym}&limit=10`, 300_000, true)
+            .get(`https://fapi.binance.com/fapi/v1/fundingRate?symbol=${encSym}&limit=10`, fundingTtl, true)
             .catch(() => null),
         ])
         if (Array.isArray(oiRaw) && Array.isArray(ratioRaw)) {
@@ -547,6 +552,7 @@ export class HookEngine {
         position,
       },
       latestClosedBarTime: closedBars.at(-1)?.time ?? 0,
+      latestClosedBarEnd: closedBars.at(-1)?.end ?? 0,
     }
   }
 
@@ -578,7 +584,9 @@ export class HookEngine {
       check(['price', 'indicator', 'dsl'].includes(kind), 'dry_run 仅适用于 price / indicator / dsl 条件')
       const sym = String(v.symbol || 'BTCUSDT').trim().toUpperCase()
       const iv = period(v.interval || '15m')
-      const spec = (v.spec && typeof v.spec === 'object' ? v.spec : v) as Dict
+      const spec: Dict = Array.isArray(v.spec)
+        ? { all: v.spec }
+        : (v.spec && typeof v.spec === 'object' ? (v.spec as Dict) : v)
       const expr = this.specToExpr(kind, spec)!
       const { env, accountKey } = this.currentEnvContext()
       const { evalInput, latestClosedBarTime } = await this.buildEvalInput(env, accountKey, sym, iv, null, expr)
@@ -603,7 +611,9 @@ export class HookEngine {
       const sessionId = String(v.sessionId || sessionFromAgent || '').trim()
       const prompt = String(v.prompt || '').trim()
       check(prompt.length > 0, '创建唤醒 Hook 必须填写唤醒时的行动备忘 prompt')
-      const spec = (v.spec && typeof v.spec === 'object' ? v.spec : {}) as Dict
+      const spec: Dict = Array.isArray(v.spec)
+        ? { all: v.spec }
+        : (v.spec && typeof v.spec === 'object' ? (v.spec as Dict) : {})
 
       let dryRunResult: Dict = { valid: true }
       let initialBarTime = 0
@@ -1075,60 +1085,89 @@ export class HookEngine {
           try {
             const expr = this.specToExpr(h.kind, h.spec)
             if (!expr) continue
-            const { evalInput, latestClosedBarTime } = await this.buildEvalInput(
+            const { evalInput, latestClosedBarTime, latestClosedBarEnd } = await this.buildEvalInput(
               h.env,
               h.accountKey,
               h.symbol,
               h.interval,
               h.lastQuotePrice,
               expr,
+              now,
             )
-            if (evalInput.quote.markPrice > 0) h.lastQuotePrice = evalInput.quote.markPrice
+            // Section V #7: Re-fetch hook after async network I/O so a removed/paused hook is NEVER resurrected!
+            const latest = this.getHook(h.id)
+            if (!latest || latest.status !== 'active') continue
+            if (evalInput.quote.markPrice > 0) latest.lastQuotePrice = evalInput.quote.markPrice
 
-            if (h.onBarClose) {
-              if (!latestClosedBarTime || latestClosedBarTime <= h.lastBarTime) {
-                this.saveHook(h)
+            if (latest.onBarClose) {
+              if (!latestClosedBarTime || latestClosedBarTime <= latest.lastBarTime) {
+                this.saveHook(latest)
                 continue
               }
-              h.lastBarTime = latestClosedBarTime
             }
 
             const res = evaluateHookExpr(expr, evalInput)
-            h.lastEvalDetail = res.details.slice(0, 6).join('; ')
+            latest.lastEvalDetail = res.details.slice(0, 6).join('; ')
+
+            // Aligned A1 (IV-2): If 5m derivatives (OI / LongShortRatio / Funding) have not yet published within 90s
+            // of bar close, do NOT advance lastBarTime yet — retry on subsequent ticks until data arrives or 90s elapses!
+            if (
+              latest.onBarClose &&
+              !res.hit &&
+              res.pendingCapitalData &&
+              latestClosedBarEnd > 0 &&
+              now - latestClosedBarEnd < 90_000
+            ) {
+              const encSym = encodeURIComponent(latest.symbol)
+              this.feeds.evictCache(`openInterestHist?symbol=${encSym}`)
+              this.feeds.evictCache(`globalLongShortAccountRatio?symbol=${encSym}`)
+              this.feeds.evictCache(`fundingRate?symbol=${encSym}`)
+              latest.lastEvalDetail = 'pending_derivatives(<90s): ' + latest.lastEvalDetail
+              this.saveHook(latest)
+              continue
+            }
+
+            if (latest.onBarClose) {
+              latest.lastBarTime = latestClosedBarTime
+            }
+
             if (res.hit) {
-              if (h.once) {
+              if (latest.once) {
                 const claimed = this.store.db
                   .prepare(`UPDATE quant_hooks SET status='triggered', updated_at=? WHERE id=? AND status='active'`)
-                  .run(now, h.id)
+                  .run(now, latest.id)
                 if (Number(claimed.changes ?? 0) === 0) continue
-                h.status = 'triggered'
-                this.ensurePinForHook(h)
+                latest.status = 'triggered'
+                this.ensurePinForHook(latest)
               }
-              h.lastTriggeredAt = now
-              h.triggerCount += 1
-              this.saveHook(h)
+              latest.lastTriggeredAt = now
+              latest.triggerCount += 1
+              this.saveHook(latest)
               this.enqueueWakeup({
-                env: h.env,
-                accountKey: h.accountKey,
-                sessionId: h.sessionId,
-                priority: h.priority,
-                summary: `[行情 Hook] ${h.symbol} (${h.interval}) 条件命中 · 标记价 ${evalInput.quote.markPrice}`,
+                env: latest.env,
+                accountKey: latest.accountKey,
+                sessionId: latest.sessionId,
+                priority: latest.priority,
+                summary: `[行情 Hook] ${latest.symbol} (${latest.interval}) 条件命中 · 标记价 ${evalInput.quote.markPrice}`,
                 detail: {
-                  hookId: h.id,
-                  kind: h.kind,
-                  symbol: h.symbol,
-                  interval: h.interval,
-                  prompt: h.prompt,
+                  hookId: latest.id,
+                  kind: latest.kind,
+                  symbol: latest.symbol,
+                  interval: latest.interval,
+                  prompt: latest.prompt,
                   quote: evalInput.quote,
                   evalDetails: res.details,
                 },
               })
             } else {
-              this.saveHook(h)
+              this.saveHook(latest)
             }
           } catch (e) {
-            h.lastEvalDetail = 'eval_error: ' + String((e as Error).message || e)
-            this.saveHook(h)
+            const latestErr = this.getHook(h.id)
+            if (latestErr && latestErr.status === 'active') {
+              latestErr.lastEvalDetail = 'eval_error: ' + String((e as Error).message || e)
+              this.saveHook(latestErr)
+            }
           }
         }
       }

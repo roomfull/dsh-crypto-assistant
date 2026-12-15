@@ -3,7 +3,7 @@ import { marketFor } from './shared/orders'
 import { sanitizeMessage } from './host/catalog'
 import { panelRoute } from './host/panel'
 import { researchTools, researchSchema, researchNav } from './host/research'
-import { Assistant } from './host/assistant'
+import { Assistant, hookManageSchema, tradePlanSchema } from './host/assistant'
 import skill from './SKILL.md'
 
 export { Assistant }
@@ -42,8 +42,8 @@ const tools: Record<string, [string, string]> = {
     'action id kind symbol interval priority onBarClose once cooldownSec expiresInSec prompt spec status sessionId allEnvs',
   ],
   trade_plan: [
-    'AI 自主交易（仅 U 本位永续 um）与客观决策记录唯一受控正门，受侧栏「交易授权模式（手动确认 / Paper 模拟盘 / Live 实盘）」与硬风控总控。action 为 status/open/modify_protection/close/cancel/reconcile/list/log_decision/log_experiment/list_decisions/list_experiments。open 必填 symbol、side(LONG/SHORT)、stopLossPrice、strategyId、thesis 及数量或金额，成交后由本地代码毫秒级自动挂设止损单。',
-    'action planId symbol side entryType entryPrice quantity quoteUsdt marginUsdt riskUsdt leverage stopLossPrice takeProfitPrice timeInForce unfilledTimeoutSec wakeOnFill strategyId strategyVersion thesis decision reason marketSnapshot candidateVersion baseVersion hypothesis inSampleMetrics outOfSampleMetrics paperMetrics verdict notes afterSeq activeOnly limit',
+    'AI 自主交易（仅 U 本位永续 um）与客观决策记录唯一受控正门，受侧栏「交易授权模式（手动确认 / Paper 模拟盘 / Live 实盘）」与硬风控总控。同一 (symbol, side) 仅允许 1 个未结清计划；action 为 status/open/add/modify_protection/close/cancel_close/cancel/reconcile/list/log_decision/log_experiment/list_decisions/list_experiments。open 必填 symbol、side(LONG/SHORT)、stopLossPrice、strategyId、thesis 及数量或金额，成交后由本地毫秒级自动挂设止损单；计划内顺势加仓用 add，分批减仓或全平用 close（支持 closePct / quantity），撤在途限价减仓单用 cancel_close。',
+    'action planId symbol side entryType entryPrice quantity quoteUsdt marginUsdt riskUsdt closePct leverage stopLossPrice takeProfitPrice timeInForce unfilledTimeoutSec wakeOnFill strategyId strategyVersion thesis decision reason marketSnapshot candidateVersion baseVersion hypothesis inSampleMetrics outOfSampleMetrics paperMetrics verdict notes afterSeq closedAfter closedAfterPlanId activeOnly limit',
   ],
   tool_search: [
     '在币安官方 MCP 搜索原生工具，返回当前可用工具和参数。按 query、category 或 cursor 搜索。',
@@ -69,6 +69,7 @@ const type = (k: string) =>
         'quoteUsdt',
         'marginUsdt',
         'riskUsdt',
+        'closePct',
         'stopLossPrice',
         'takeProfitPrice',
         'unfilledTimeoutSec',
@@ -79,94 +80,6 @@ const type = (k: string) =>
       : ['spec', 'marketSnapshot', 'inSampleMetrics', 'outOfSampleMetrics', 'paperMetrics'].includes(k)
         ? 'object'
         : 'string'
-
-function tradePlanSchema() {
-  return {
-    type: 'object',
-    properties: {
-      action: {
-        type: 'string',
-        enum: [
-          'status',
-          'open',
-          'modify_protection',
-          'close',
-          'cancel',
-          'reconcile',
-          'list',
-          'log_decision',
-          'log_experiment',
-          'list_decisions',
-          'list_experiments',
-        ],
-      },
-      planId: { type: 'string' },
-      symbol: { type: 'string', description: '完整 U 本位交易对，如 BTCUSDT' },
-      side: { type: 'string', enum: ['LONG', 'SHORT'] },
-      entryType: { type: 'string', enum: ['LIMIT', 'MARKET'] },
-      entryPrice: { type: 'number' },
-      quantity: { type: ['number', 'string'] },
-      quoteUsdt: { type: 'number', description: '按名义金额 USDT 换算数量' },
-      marginUsdt: { type: 'number', description: '按初始保证金 USDT 换算数量' },
-      riskUsdt: { type: 'number', description: '按单笔固定止损金额 USDT 换算数量' },
-      leverage: { type: 'integer' },
-      stopLossPrice: { type: 'number', description: 'open 时强制必填的止损触发价（标记价）' },
-      takeProfitPrice: { type: 'number', description: '可选止盈触发价（标记价）' },
-      type: { type: 'string', enum: ['MARKET', 'LIMIT'], description: 'close 主动平仓时的委托类型，默认 MARKET' },
-      closeType: { type: 'string', enum: ['MARKET', 'LIMIT'] },
-      price: { type: 'number', description: 'close 使用 LIMIT 限价平仓时的委托价' },
-      closePrice: { type: 'number' },
-      timeInForce: { type: 'string', enum: ['GTC', 'IOC', 'FOK', 'GTX'] },
-      unfilledTimeoutSec: { type: 'integer', description: '限价入场超时自动撤单秒数，默认 1800' },
-      wakeOnFill: { type: 'boolean', description: '成交且本地挂妥止损后是否唤醒会话，默认 true' },
-      strategyId: { type: 'string' },
-      strategyVersion: { type: 'string' },
-      thesis: { type: 'string', description: '入场依据与认错失效条件' },
-      decision: { type: 'string', enum: ['skip', 'watch', 'cancel_plan', 'early_exit', 'note'] },
-      reason: { type: 'string' },
-      marketSnapshot: { type: 'object', additionalProperties: true },
-      candidateVersion: { type: 'string' },
-      baseVersion: { type: 'string' },
-      hypothesis: { type: 'string' },
-      inSampleMetrics: { type: 'object', additionalProperties: true },
-      outOfSampleMetrics: { type: 'object', additionalProperties: true },
-      paperMetrics: { type: 'object', additionalProperties: true },
-      verdict: { type: 'string' },
-      notes: { type: 'string' },
-      afterSeq: { type: 'integer' },
-      closedAfter: { type: 'integer', description: 'list 时按平仓时间戳 closedAt > closedAfter 增量筛选复盘样本' },
-      activeOnly: { type: 'boolean' },
-      limit: { type: 'integer' },
-    },
-    required: ['action'],
-    additionalProperties: false,
-  }
-}
-
-function hookManageSchema() {
-  return {
-    type: 'object',
-    properties: {
-      action: { type: 'string', enum: ['create', 'list', 'get', 'pause', 'resume', 'remove', 'dry_run'] },
-      id: { type: 'string' },
-      kind: { type: 'string', enum: ['order', 'price', 'indicator', 'dsl'] },
-      symbol: { type: 'string' },
-      interval: { type: 'string' },
-      priority: { type: 'string', enum: ['CRITICAL', 'TRADE', 'SIGNAL', 'RESEARCH'] },
-      onBarClose: { type: 'boolean' },
-      once: { type: 'boolean' },
-      cooldownSec: { type: 'number' },
-      expiresInSec: { type: 'number' },
-      prompt: { type: 'string', description: '唤醒会话时附带的行动备忘指令' },
-      spec: { type: 'object', additionalProperties: true },
-      status: { type: 'string' },
-      sessionId: { type: 'string' },
-      allEnvs: { type: 'boolean' },
-    },
-    required: ['action'],
-    additionalProperties: false,
-  }
-}
 
 export function apply(ctx: any) {
   const app = new Assistant()

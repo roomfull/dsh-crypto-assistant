@@ -141,7 +141,7 @@ export function updateQuote(events: Map<string, any>, pair: string, e: Dict) {
     events.set('mark', { markPrice: e.p, lastFundingRate: e.r, nextFundingTime: e.T, ts: e.E })
 }
 
-type Cache = { until: number; promise: Promise<any> }
+type Cache = { at: number; until: number; promise: Promise<any> }
 type Detail = { socket: Socket; at: number; events: Map<string, any> }
 
 export class Feeds {
@@ -190,9 +190,14 @@ export class Feeds {
         })
       throw e
     })
-    this.cache.set(url, { until: now + ttl, promise })
+    this.cache.set(url, { at: now, until: now + ttl, promise })
     if (this.cache.size > 600) for (const [k, val] of this.cache) if (val.until < now) this.cache.delete(k)
     return promise
+  }
+  evictCache(prefixOrSubstring: string) {
+    for (const k of this.cache.keys()) {
+      if (k.includes(prefixOrSubstring)) this.cache.delete(k)
+    }
   }
   pinDetail(m: Market, s: string, i = '15m', mark = false): string {
     const mkt = market(m),
@@ -506,7 +511,14 @@ export class Feeds {
           if (e.k) {
             const k = e.k
             events.set('kTime', Date.now())
-            events.set('k', parseBars([[k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, 0, 0, k.Q]])[0])
+            const parsed = parseBars([[k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, 0, 0, k.Q]])[0]
+            if (parsed) {
+              parsed.forming = !Boolean(k.x)
+              events.set('k', parsed)
+              if (k.x) {
+                events.set('lastClosedK', { ...parsed, forming: false })
+              }
+            }
           }
           if (e.p && e.e === 'markPriceUpdate') events.set('mark', e)
           if (e.e === 'aggTrade') events.set('trade', e)
@@ -538,19 +550,57 @@ export class Feeds {
       '&limit=500' +
       (end ? '&endTime=' + end : '')
     const prev = this.details.get([m, s, i, mark].join(':'))
-    const raw = await this.get(
-      path,
-      end ? 600000 : prev && Date.now() - prev.socket.last < 5000 ? 15000 : 4000,
-    )
-    const bars = parseBars(raw)
+    const ttl = end ? 600000 : prev && Date.now() - prev.socket.last < 5000 ? 15000 : 4000
+    let raw = await this.get(path, ttl)
+    let cachedAt = this.cache.get(path)?.at ?? Date.now()
+    let bars = parseBars(raw)
     if (!bars.length) throw Error('无可用 K 线')
+
+    // Aligned A1: Never treat a pre-close cached REST snapshot as closed simply because local Date.now() crossed last.end!
+    if (!end && cachedAt <= bars.at(-1)!.end && Date.now() > bars.at(-1)!.end) {
+      this.cache.delete(path)
+      raw = await this.get(path, ttl)
+      cachedAt = this.cache.get(path)?.at ?? Date.now()
+      bars = parseBars(raw)
+      if (!bars.length) throw Error('无可用 K 线')
+    }
+    if (!end) {
+      for (const b of bars) {
+        if (b.end >= cachedAt) b.forming = true
+      }
+    }
+
     const d = !end && v.stream ? this.detail(m, s, i, mark) : undefined
     const k = (d && Date.now() - (d.events.get('kTime') || 0) < 8000 ? d.events.get('k') : undefined) as
-      Bar | undefined
+      | Bar
+      | undefined
     if (k && k.time >= bars.at(-1)!.time) {
-      if (k.time === bars.at(-1)!.time) bars[bars.length - 1] = k
-      else if (k.time * 1000 === bars.at(-1)!.end + 1) bars.push(k)
-      else this.cache.delete(path)
+      if (k.time === bars.at(-1)!.time) {
+        bars[bars.length - 1] = { ...k }
+        if (k.forming && Date.now() > k.end) {
+          this.cache.delete(path)
+        }
+      } else if (k.time * 1000 === bars.at(-1)!.end + 1) {
+        const sealedPrev = d?.events.get('lastClosedK') as Bar | undefined
+        if (sealedPrev && sealedPrev.time === bars.at(-1)!.time) {
+          bars[bars.length - 1] = { ...sealedPrev, forming: false }
+        } else if (bars.at(-1)!.forming) {
+          this.cache.delete(path)
+          const freshRaw = await this.get(path, ttl)
+          const freshAt = this.cache.get(path)?.at ?? Date.now()
+          const freshBars = parseBars(freshRaw)
+          if (freshBars.length) {
+            for (const b of freshBars) {
+              if (b.end >= freshAt) b.forming = true
+            }
+            bars = freshBars
+          }
+        }
+        if (k.time > bars.at(-1)!.time) bars.push({ ...k })
+        else if (k.time === bars.at(-1)!.time) bars[bars.length - 1] = { ...k }
+      } else {
+        this.cache.delete(path)
+      }
     }
     return { bars, live: !!k, mark: d?.events.get('mark')?.p }
   }

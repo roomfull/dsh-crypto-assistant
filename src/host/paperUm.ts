@@ -327,7 +327,7 @@ export class PaperUmGateway implements UmExecutionPort {
       )
   }
 
-  async getAccountSnapshot(symbol?: string): Promise<UmAccountSnapshot> {
+  async getAccountSnapshot(symbol?: string, _opts?: { includeDailyPnl?: boolean }): Promise<UmAccountSnapshot> {
     const symFilter = symbol ? symbol.trim().toUpperCase() : ''
     const balance = this.getBalance()
     const rawPos = this.loadPositions()
@@ -607,14 +607,17 @@ export class PaperUmGateway implements UmExecutionPort {
     timeInForce?: 'GTC' | 'IOC' | 'FOK' | 'GTX'
     clientOrderId: string
   }): Promise<UmOrder> {
+    const startEpoch = this.resetEpoch
     const sym = req.symbol.trim().toUpperCase()
     const existing = await this.queryOrder({ symbol: sym, clientOrderId: req.clientOrderId })
     check(!existing, '重复的 clientOrderId: ' + req.clientOrderId)
     const quote = await this.getMarketQuote(sym)
+    check(this.resetEpoch === startEpoch, '模拟账户在委托处理期间已重置，已取消旧开仓委托')
     check(quote.markPrice > 0, '模拟盘缺少实时行情数据')
 
     // IV-1: Margin & available balance check (-2019 Margin is insufficient)
     const snap = await this.getAccountSnapshot(sym)
+    check(this.resetEpoch === startEpoch, '模拟账户在委托处理期间已重置，已取消旧开仓委托')
     const lev = this.getSymbolLeverageSync(sym)
     const refPx =
       req.type === 'LIMIT'
@@ -690,8 +693,10 @@ export class PaperUmGateway implements UmExecutionPort {
     quantity: string
     clientAlgoId: string
   }): Promise<UmOrder> {
+    const startEpoch = this.resetEpoch
     const sym = req.symbol.trim().toUpperCase()
     const quote = await this.getMarketQuote(sym)
+    check(this.resetEpoch === startEpoch, '模拟账户在委托处理期间已重置，已取消旧保护单')
     check(quote.markPrice > 0, '模拟盘缺少有效标记价')
     const trig = Number(req.triggerPrice)
     check(Number.isFinite(trig) && trig > 0, '触发价无效')
@@ -744,8 +749,10 @@ export class PaperUmGateway implements UmExecutionPort {
     price?: string
     clientOrderId: string
   }): Promise<UmOrder> {
+    const startEpoch = this.resetEpoch
     const sym = req.symbol.trim().toUpperCase()
     const quote = await this.getMarketQuote(sym)
+    check(this.resetEpoch === startEpoch, '模拟账户在委托处理期间已重置，已取消旧平仓单')
     check(quote.markPrice > 0, '模拟盘缺少实时行情')
     const now = Date.now()
     const order: StoredPaperOrder = {
