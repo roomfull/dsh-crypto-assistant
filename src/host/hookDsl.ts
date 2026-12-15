@@ -284,6 +284,7 @@ export function exprNeedsHigherBars(expr: unknown, baseInterval = '15m'): string
 export type CapitalDeps = {
   needsMetrics: boolean
   needsOiChange: boolean
+  needsOiValue: boolean
   needsRatio: boolean
   needsFunding: boolean
 }
@@ -301,6 +302,7 @@ export function analyzeCapitalDeps(expr: unknown): CapitalDeps {
   const deps: CapitalDeps = {
     needsMetrics: false,
     needsOiChange: false,
+    needsOiValue: false,
     needsRatio: false,
     needsFunding: false,
   }
@@ -315,6 +317,7 @@ export function analyzeCapitalDeps(expr: unknown): CapitalDeps {
       deps.needsOiChange = true
     } else if (raw === 'oiValue') {
       deps.needsMetrics = true
+      deps.needsOiValue = true
     } else if (raw === 'ratio') {
       deps.needsMetrics = true
       deps.needsRatio = true
@@ -323,6 +326,7 @@ export function analyzeCapitalDeps(expr: unknown): CapitalDeps {
     } else if (raw === 'score' && modelUsesCapital) {
       deps.needsMetrics = true
       deps.needsOiChange = true
+      deps.needsOiValue = true
       deps.needsRatio = true
       deps.needsFunding = true
     }
@@ -970,6 +974,7 @@ export function evaluateHookExpr(
       capDeps.needsMetrics &&
       (metricTs < expectedMetricTs ||
         (capDeps.needsOiChange && lastFrame.values.oi == null) ||
+        (capDeps.needsOiValue && lastFrame.values.oiValue == null) ||
         (capDeps.needsRatio && lastFrame.values.ratio == null))
     const missingFunding = capDeps.needsFunding && lastFrame.values.funding == null
     pendingCapitalData = Boolean(missingMetrics || missingFunding)

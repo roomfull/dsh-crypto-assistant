@@ -485,11 +485,29 @@ test('[Audit-4, 5 & 7] 默认配置零路径污染、A2 已发生日亏熔断口
     })
     assert.ok(res.plannedLossUsdt >= 20 && res.plannedLossUsdt <= 25)
 
-    // Once already incurred daily loss reaches -60 -> circuit break blocks new entry!
+    // Once already incurred daily loss reaches -60:
+    // - Paper mode (`paper:default`): soft advisory warning (does NOT hard-block AI cultivation)
+    // - Live mode (`live:uid:888888`): hard circuit breaker blocks new entry!
+    const paperDailyRes = risk.validateOpenPlan({
+      envKey: 'paper:default',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      hedgeMode: false,
+      entryRefPrice: 100000,
+      stopLossPrice: 99000,
+      finalQty: '0.01',
+      leverage: 3,
+      quoteAgeMs: 100,
+      existingPositions: [],
+      openEntryOrders: [],
+      dailyNetPnlUsdt: -60,
+    })
+    assert.match(paperDailyRes.advisoryWarning || '', /模拟盘日亏复盘提醒|已触及复盘阈值/)
+
     assert.throws(
       () =>
         risk.validateOpenPlan({
-          envKey: 'paper:default',
+          envKey: 'live:uid:888888',
           symbol: 'BTCUSDT',
           side: 'LONG',
           hedgeMode: false,

@@ -456,8 +456,8 @@ export class HookEngine {
         const lastEnd = closedBars.at(-1)?.end ?? 0
         const derivTtl = lastEnd > 0 && now - lastEnd < 90_000 ? 10_000 : 60_000
         const fundingTtl = lastEnd > 0 && now - lastEnd < 90_000 ? 15_000 : 300_000
-        const needOiEndpoint = capDeps.needsMetrics && (capDeps.needsOiChange || !capDeps.needsRatio)
-        const needRatioEndpoint = capDeps.needsMetrics && (capDeps.needsRatio || !capDeps.needsOiChange)
+        const needOiEndpoint = capDeps.needsOiChange || capDeps.needsOiValue
+        const needRatioEndpoint = capDeps.needsRatio
         const [oiRaw, ratioRaw, fundingRaw] = await Promise.all([
           needOiEndpoint
             ? this.feeds

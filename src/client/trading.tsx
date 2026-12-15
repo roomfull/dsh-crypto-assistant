@@ -230,6 +230,7 @@ function QuantAuthSettings({
     maxTotalExposureUsdt: 1000,
     maxDailyLossUsdt: 60,
     maxDailyWakeups: 0,
+    aiDecisionTimeoutSec: 60,
     workspacePath: '',
   }
   const paper = status.quantSummary?.paperAccount
@@ -249,6 +250,7 @@ function QuantAuthSettings({
   const [maxTotExp, setMaxTotExp] = useState(String(q.maxTotalExposureUsdt ?? 1000))
   const [maxDailyLoss, setMaxDailyLoss] = useState(String(q.maxDailyLossUsdt ?? 60))
   const [maxWake, setMaxWake] = useState(String(q.maxDailyWakeups ?? 0))
+  const [aiTimeoutSec, setAiTimeoutSec] = useState(String(q.aiDecisionTimeoutSec ?? 60))
   const [wsPath, setWsPath] = useState(String(q.workspacePath ?? ''))
 
   useEffect(() => {
@@ -260,6 +262,7 @@ function QuantAuthSettings({
     setMaxTotExp(String(status.quant.maxTotalExposureUsdt ?? 1000))
     setMaxDailyLoss(String(status.quant.maxDailyLossUsdt ?? 60))
     setMaxWake(String(status.quant.maxDailyWakeups ?? 0))
+    setAiTimeoutSec(String(status.quant.aiDecisionTimeoutSec ?? 60))
     setWsPath(String(status.quant.workspacePath ?? ''))
   }, [
     status.quant?.mode,
@@ -268,6 +271,7 @@ function QuantAuthSettings({
     status.quant?.maxTotalExposureUsdt,
     status.quant?.maxDailyLossUsdt,
     status.quant?.maxDailyWakeups,
+    status.quant?.aiDecisionTimeoutSec,
     status.quant?.workspacePath,
   ])
 
@@ -417,6 +421,10 @@ function QuantAuthSettings({
                 </label>
               </div>
               <label>
+                AI 超限思考决断时限（秒，默认 60；填 0 表示仅唤醒提醒不自动削峰）
+                <input inputMode="numeric" value={aiTimeoutSec} onChange={(e) => setAiTimeoutSec(e.target.value)} />
+              </label>
+              <label>
                 量化工作区目录（导出只读 JSONL 记录镜像）
                 <input
                   value={wsPath}
@@ -438,6 +446,7 @@ function QuantAuthSettings({
                           maxTotalExposureUsdt: Number(maxTotExp),
                           maxDailyLossUsdt: Number(maxDailyLoss),
                           maxDailyWakeups: Number(maxWake),
+                          aiDecisionTimeoutSec: Number(aiTimeoutSec),
                           workspacePath: wsPath,
                         }),
                       '硬风控配置已保存',

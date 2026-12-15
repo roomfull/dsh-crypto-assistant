@@ -263,7 +263,8 @@ test('[R6-P1-04, 05, 06, 07, 08, 14 & 15 · Aligned A2] 未成交首单归并底
   const snap4 = await ctx4.paper.getAccountSnapshot()
   assert.ok(Math.abs(ctx4.plans.getPlan(limPlan.planId)!.avgEntryPrice - snap4.positions[0].entryPrice) < 1e-6)
 
-  // 05: Cross-symbol total exposure cap (BTC 1900 + ETH 900 = 2800 > 2500) -> auto-trims BTC excess so total <= 2500
+  // 05: Cross-symbol total exposure cap (BTC 1900 + ETH 900 = 2800 > 2500):
+  // T=0 protects full 0.020 BTC & arms 60s AI watchdog; T>=60s trims ONLY excess BTC so total <= 2500
   const ctx5 = setupHarness(t)
   ctx5.risk.updateFromPanel({ maxTotalExposureUsdt: 2500 }, { connected: false })
   ctx5.paper.setQuoteProvider((sym) => {
@@ -283,16 +284,18 @@ test('[R6-P1-04, 05, 06, 07, 08, 14 & 15 · Aligned A2] 未成交首单归并底
   })
   const { deliver: del5 } = await createTimedOutEntry(ctx5, tightOpen)
   await ctx5.plans.openPlan({ ...baseOpen, symbol: 'ETHUSDT', quantity: '0.300', stopLossPrice: 2980, takeProfitPrice: 3200 })
-  await ctx5.plans.openPlan(tightOpen)
+  const btc5 = await ctx5.plans.openPlan(tightOpen)
   await del5()
+  assert.equal(ctx5.plans.getPlan(btc5.planId)?.slCoveredQty, '0.02')
+  await ctx5.plans.tick(Date.now() + 61_000)
   const snap5 = await ctx5.paper.getAccountSnapshot()
   const total5 = snap5.positions.reduce((s, p) => s + Number(p.qty) * p.markPrice, 0)
   assert.ok(total5 <= 2500)
 
-  // 06 & 07: First trim EXPIRED (0 fill) escalates to EMERGENCY_CLOSING & flattens; normal trim back to slCoveredQty STILL emits CRITICAL
+  // 06 & 07: First watchdog trim EXPIRED (0 fill) keeps full STOP_MARKET without wiping compliant base, and retries excess trim on next tick!
   const ctx6 = setupHarness(t)
   const { deliver: del6 } = await createTimedOutEntry(ctx6, baseOpen)
-  await ctx6.plans.openPlan(baseOpen)
+  const act6 = await ctx6.plans.openPlan(baseOpen)
   const origReduce6 = ctx6.paper.placeReduceOrder.bind(ctx6.paper)
   let trimCalls = 0
   ctx6.paper.placeReduceOrder = async (req) => {
@@ -314,30 +317,37 @@ test('[R6-P1-04, 05, 06, 07, 08, 14 & 15 · Aligned A2] 未成交首单归并底
     return origReduce6(req)
   }
   await del6()
-  await ctx6.plans.tick(Date.now() + 20_000)
-  assert.equal((await ctx6.paper.getAccountSnapshot()).positions.length, 0)
+  await ctx6.plans.tick(Date.now() + 61_000)
+  assert.equal(ctx6.plans.getPlan(act6.planId)?.slCoveredQty, '0.02')
+  assert.equal(ctx6.plans.getPlan(act6.planId)?.riskDecisionDeadlineAt, 1)
+  await ctx6.plans.tick(Date.now() + 80_000)
+  assert.equal((await ctx6.paper.getAccountSnapshot()).positions[0]?.qty, '0.019')
+  assert.equal(ctx6.plans.getPlan(act6.planId)?.slCoveredQty, '0.019')
   assert.ok(ctx6.wakeNotices.some((w) => w.priority === 'CRITICAL'))
 
   const ctx7 = setupHarness(t)
   const { deliver: del7 } = await createTimedOutEntry(ctx7, baseOpen)
-  await ctx7.plans.openPlan(baseOpen)
+  const act7 = await ctx7.plans.openPlan(baseOpen)
   ctx7.wakeNotices.length = 0
   await del7()
-  assert.equal((await ctx7.paper.getAccountSnapshot()).positions[0]?.qty, '0.01')
   assert.ok(ctx7.wakeNotices.some((w) => w.priority === 'CRITICAL'))
+  await ctx7.plans.tick(Date.now() + 61_000)
+  assert.equal((await ctx7.paper.getAccountSnapshot()).positions[0]?.qty, '0.019')
+  assert.equal(ctx7.plans.getPlan(act7.planId)?.slCoveredQty, '0.019')
 
-  // 08 (Aligned A2): Late fill at 98200 pulls merged avgEntryPrice to ~96620 so remaining 0.010 breaches 25 USDT -> EMERGENCY_CLOSING full flatten + CRITICAL!
+  // 08: Late fill at 98200 pulls merged avgEntryPrice to ~96620; T=0 attaches 0.020 SL + CRITICAL, T>=60s trims ONLY excess down to safeQty 0.008!
   const ctx8 = setupHarness(t)
   const { deliver: del8 } = await createTimedOutEntry(ctx8, baseOpen)
-  await ctx8.plans.openPlan(baseOpen)
+  const act8 = await ctx8.plans.openPlan(baseOpen)
   ctx8.wakeNotices.length = 0
   ctx8.market.px = 98200
   await del8()
-  await ctx8.plans.tick(Date.now() + 30_000)
-  const snap8 = await ctx8.paper.getAccountSnapshot()
-  assert.equal(snap8.positions.length, 0, 'Aligned A2: post-trim redline breach must emergency flatten 100%')
-  assert.equal(snap8.openAlgoOrders.length, 0)
   assert.ok(ctx8.wakeNotices.some((w) => w.priority === 'CRITICAL'))
+  assert.equal(ctx8.plans.getPlan(act8.planId)?.slCoveredQty, '0.02')
+  await ctx8.plans.tick(Date.now() + 61_000)
+  const snap8 = await ctx8.paper.getAccountSnapshot()
+  assert.equal(snap8.positions[0]?.qty, '0.008')
+  assert.equal(ctx8.plans.getPlan(act8.planId)?.slCoveredQty, '0.008')
 
   // 14: Solo revival records late fill commission matching Paper ledger
   const ctx14 = setupHarness(t)

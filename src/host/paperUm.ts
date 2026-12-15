@@ -47,7 +47,10 @@ export class PaperUmGateway implements UmExecutionPort {
   private resetEpoch = 0
   private activeTickPromise: Promise<void> | null = null
   private quoteOverride?: QuoteProvider
-  private rulesCache = new Map<string, { until: number; stepSize: string; tickSize: string; minQty: string; minNotional: number }>()
+  private rulesCache = new Map<
+    string,
+    { until: number; stepSize: string; tickSize: string; minQty: string; minNotional: number; rulesVerified?: boolean }
+  >()
 
   constructor(
     private readonly store: Store,
@@ -99,7 +102,9 @@ export class PaperUmGateway implements UmExecutionPort {
         stop_price TEXT NOT NULL,
         reduce_only INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        fee_usdt TEXT NOT NULL DEFAULT '0',
+        realized_pnl TEXT NOT NULL DEFAULT '0'
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_um_client_id ON paper_um_orders(account_key, client_order_id);
       CREATE TABLE IF NOT EXISTS paper_um_realized (
@@ -112,9 +117,15 @@ export class PaperUmGateway implements UmExecutionPort {
         ts INTEGER NOT NULL
       );
     `)
-    try {
-      this.store.db.exec('ALTER TABLE paper_um_positions ADD COLUMN last_funding_ts INTEGER NOT NULL DEFAULT 0')
-    } catch {}
+    for (const ddl of [
+      'ALTER TABLE paper_um_positions ADD COLUMN last_funding_ts INTEGER NOT NULL DEFAULT 0',
+      "ALTER TABLE paper_um_orders ADD COLUMN fee_usdt TEXT NOT NULL DEFAULT '0'",
+      "ALTER TABLE paper_um_orders ADD COLUMN realized_pnl TEXT NOT NULL DEFAULT '0'",
+    ]) {
+      try {
+        this.store.db.exec(ddl)
+      } catch {}
+    }
     const maxRow = this.store.db
       .prepare('SELECT COUNT(*) AS cnt FROM paper_um_orders')
       .get() as { cnt?: number } | undefined
@@ -175,12 +186,14 @@ export class PaperUmGateway implements UmExecutionPort {
     const notionalF = filters.find((f) => f.filterType === 'MIN_NOTIONAL' || f.filterType === 'NOTIONAL')
     const fallbackStep = sym.startsWith('BTC') || sym.startsWith('ETH') ? '0.001' : '0.01'
     const fallbackTick = sym.startsWith('BTC') ? '0.1' : '0.01'
+    const hasAuthenticLot = Number(lot?.stepSize) > 0 && Number(lot?.minQty) > 0
     const entry = {
-      until: now + (item ? 600_000 : 15_000),
-      stepSize: String(lot?.stepSize || fallbackStep),
-      minQty: String(lot?.minQty || lot?.stepSize || fallbackStep),
+      until: now + (hasAuthenticLot ? 600_000 : 15_000),
+      stepSize: hasAuthenticLot ? String(lot!.stepSize) : String(lot?.stepSize || fallbackStep),
+      minQty: hasAuthenticLot ? String(lot!.minQty) : String(lot?.minQty || lot?.stepSize || fallbackStep),
       tickSize: String(priceF?.tickSize || fallbackTick),
       minNotional: Number(notionalF?.notional ?? notionalF?.minNotional ?? 5),
+      rulesVerified: hasAuthenticLot,
     }
     this.rulesCache.set(sym, entry)
     return entry
@@ -222,6 +235,7 @@ export class PaperUmGateway implements UmExecutionPort {
       tickSize: rules.tickSize,
       minQty: rules.minQty,
       minNotional: rules.minNotional,
+      rulesVerified: rules.rulesVerified,
     }
   }
 
@@ -298,13 +312,19 @@ export class PaperUmGateway implements UmExecutionPort {
       reduceOnly: Boolean(r.reduce_only),
       createdAt: Number(r.created_at),
       updateTime: Number(r.updated_at),
+      ...(r.fee_usdt != null ? { feeUsdt: String(r.fee_usdt) } : {}),
+      ...(r.realized_pnl != null ? { realizedPnl: String(r.realized_pnl) } : {}),
     }
   }
 
   private saveOrder(o: StoredPaperOrder) {
     this.store.db
       .prepare(
-        `INSERT OR REPLACE INTO paper_um_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO paper_um_orders (
+           account_key, order_id, client_order_id, symbol, is_algo, side, position_side,
+           type, status, orig_qty, executed_qty, avg_price, price, stop_price,
+           reduce_only, created_at, updated_at, fee_usdt, realized_pnl
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         this.accountKey(),
@@ -324,6 +344,8 @@ export class PaperUmGateway implements UmExecutionPort {
         o.reduceOnly ? 1 : 0,
         o.createdAt,
         o.updateTime,
+        o.feeUsdt ?? '0',
+        o.realizedPnl ?? '0',
       )
   }
 
@@ -556,8 +578,8 @@ export class PaperUmGateway implements UmExecutionPort {
       order.avgPrice = String(fillPrice)
       order.status = 'FILLED'
       order.updateTime = now
-      order.feeUsdt = fee.toFixed(6)
-      order.realizedPnl = realized.toFixed(6)
+      order.feeUsdt = new Decimal(order.feeUsdt || '0').plus(fee).toFixed(6)
+      order.realizedPnl = new Decimal(order.realizedPnl || '0').plus(realized).toFixed(6)
       if (capturedMfe != null) order.posMfeUsdt = capturedMfe
       if (capturedMae != null) order.posMaeUsdt = capturedMae
       this.saveOrder(order)

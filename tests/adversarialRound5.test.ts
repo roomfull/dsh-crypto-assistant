@@ -522,17 +522,23 @@ test('[R5-16, 17 & Aligned A1] 老单超时标 REJECTED 后已有同币种新计
   assert.equal(ctxMerge.plans.getPlan(oldIdA)?.status, 'REJECTED')
   assert.ok(ctxMerge.plans.getPlan(oldIdA)?.closeReason.startsWith('LATE_FILL_MERGED_TO_'))
 
-  // Case B (Exceeds maxRiskPerTradeUsdt=25: SL = 93800 so 0.020 risk ≈ 26.3 USDT > 25 USDT) -> auto-trims excess 0.010!
+  // Case B (Exceeds maxRiskPerTradeUsdt=25: SL = 93800 so 0.020 risk ≈ 25.9 USDT > 25 USDT):
+  // T=0 attaches full 0.020 SL & arms 60s AI decision watchdog; at T>=60s trims ONLY excess 0.001 down to max safe qty 0.019!
   const ctxTrim = createIsolatedHarness(t)
   const { deliverLateFill: deliverB } = await createDelayedFirstOrder(ctxTrim, baseOpen)
   const activeB = await ctxTrim.plans.openPlan(baseOpen)
   await deliverB()
+  const beforeWatchdogB = ctxTrim.plans.getPlan(activeB.planId)!
+  assert.equal(beforeWatchdogB.slCoveredQty, '0.02')
+  assert.ok(beforeWatchdogB.riskDecisionDeadlineAt > 0)
+  await ctxTrim.plans.tick(Date.now() + 61_000)
   const activeListB = ctxTrim.plans.listPlans({ activeOnly: true })
   const snapB = await ctxTrim.paper.getAccountSnapshot()
   assert.equal(activeListB.length, 1)
   assert.equal(activeListB[0].planId, activeB.planId)
-  assert.equal(snapB.positions[0]?.qty, '0.01')
-  assert.equal(activeListB[0].slCoveredQty, '0.01')
+  assert.equal(snapB.positions[0]?.qty, '0.019')
+  assert.equal(activeListB[0].slCoveredQty, '0.019')
+  assert.equal(activeListB[0].riskDecisionDeadlineAt, 0)
 
   // Case C (R5-17): Mode switch re-checks getUnfinishedPlanSummary AFTER getAccountSnapshot resolves inside risk.mutex
   const ctxSwitch = createIsolatedHarness(t)

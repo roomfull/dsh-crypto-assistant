@@ -17,6 +17,7 @@ export type QuantAuthConfig = {
   maxDailyLossUsdt: number
   cooldownMs: number
   maxDailyWakeups: number
+  aiDecisionTimeoutSec: number
   workspacePath: string
 }
 
@@ -56,6 +57,8 @@ export function defaultQuantAuthConfig(): QuantAuthConfig {
     cooldownMs: 5000,
     // 0 = unlimited daily wakeups (cost control relies on event-driven hooks rather than throttling the Agent)
     maxDailyWakeups: 0,
+    // Default 60s thinking window for AI to decide on unexpected post-fill risk breaches (0 = alert only, no auto-trim)
+    aiDecisionTimeoutSec: 60,
     // Unbound by default so unconfigured instances and automated tests never pollute user directories
     workspacePath: '',
   }
@@ -151,6 +154,12 @@ export class RiskGuard {
         Number.isSafeInteger(saved.maxDailyWakeups) && saved.maxDailyWakeups! >= 0
           ? saved.maxDailyWakeups!
           : base.maxDailyWakeups,
+      aiDecisionTimeoutSec:
+        Number.isSafeInteger(saved.aiDecisionTimeoutSec) &&
+        saved.aiDecisionTimeoutSec! >= 0 &&
+        saved.aiDecisionTimeoutSec! <= 600
+          ? saved.aiDecisionTimeoutSec!
+          : base.aiDecisionTimeoutSec,
       workspacePath: typeof saved.workspacePath === 'string' ? saved.workspacePath.trim() : base.workspacePath,
     }
   }
@@ -229,6 +238,7 @@ export class RiskGuard {
       maxDailyLossUsdt: num(patch.maxDailyLossUsdt, cur.maxDailyLossUsdt, '单日亏损熔断额'),
       cooldownMs: intNum(patch.cooldownMs, cur.cooldownMs, '开仓冷却毫秒', 0, 3600_000),
       maxDailyWakeups: intNum(patch.maxDailyWakeups, cur.maxDailyWakeups, '每日最大唤醒次数', 0, 100_000),
+      aiDecisionTimeoutSec: intNum(patch.aiDecisionTimeoutSec, cur.aiDecisionTimeoutSec, 'AI 超限思考决断时限', 0, 600),
       workspacePath:
         patch.workspacePath !== undefined ? String(patch.workspacePath).trim() : cur.workspacePath,
     }
@@ -244,9 +254,14 @@ export class RiskGuard {
     return updated
   }
 
-  isCircuitBroken(dailyNetPnlUsdt: number): boolean {
+  isDailyLossTriggered(dailyNetPnlUsdt: number): boolean {
     const cfg = this.config
-    return cfg.paused || (cfg.maxDailyLossUsdt > 0 && dailyNetPnlUsdt <= -cfg.maxDailyLossUsdt)
+    return cfg.maxDailyLossUsdt > 0 && dailyNetPnlUsdt <= -cfg.maxDailyLossUsdt
+  }
+
+  isCircuitBroken(dailyNetPnlUsdt: number, env: 'paper' | 'live' = 'live'): boolean {
+    const cfg = this.config
+    return cfg.paused || (env === 'live' && this.isDailyLossTriggered(dailyNetPnlUsdt))
   }
 
   validateOpenPlan(input: OpenRiskCheckInput): {
@@ -254,6 +269,7 @@ export class RiskGuard {
     orderNotionalUsdt: number
     symbolExposureAfterUsdt: number
     totalExposureAfterUsdt: number
+    advisoryWarning?: string
   } {
     const cfg = this.config
     const now = input.now ?? Date.now()
@@ -299,12 +315,18 @@ export class RiskGuard {
       )
     }
 
-    // Aligned A2 policy: circuit-break strictly on realized + current floating daily loss at entry time
-    if (cfg.maxDailyLossUsdt > 0) {
-      check(
-        input.dailyNetPnlUsdt > -cfg.maxDailyLossUsdt,
-        `硬风控熔断：当日累计净盈亏 ${input.dailyNetPnlUsdt.toFixed(2)} USDT 已触及亏损红线 -${cfg.maxDailyLossUsdt} USDT`,
-      )
+    // Aligned A3: Live mode hard-locks new entries on daily loss circuit breaker; Paper mode allows continued cultivation with advisory warning + CRITICAL review wakeup!
+    const isPaper = String(input.envKey || '').startsWith('paper:')
+    let advisoryWarning: string | undefined
+    if (this.isDailyLossTriggered(input.dailyNetPnlUsdt)) {
+      if (!isPaper) {
+        check(
+          false,
+          `硬风控熔断：当日累计净盈亏 ${input.dailyNetPnlUsdt.toFixed(2)} USDT 已触及亏损红线 -${cfg.maxDailyLossUsdt} USDT`,
+        )
+      } else {
+        advisoryWarning = `[模拟盘日亏复盘提醒] 当日累计净盈亏 ${input.dailyNetPnlUsdt.toFixed(2)} USDT 已触及复盘阈值 -${cfg.maxDailyLossUsdt} USDT（模拟培养模式已放行，请先深度复盘亏损原因并谨慎控制仓位）`
+      }
     }
 
     const coolKey = `${input.envKey}:${sym}:${input.side}`
@@ -386,6 +408,7 @@ export class RiskGuard {
       orderNotionalUsdt: Number(orderNotional.toFixed(4)),
       symbolExposureAfterUsdt: Number(symbolAfter.toFixed(4)),
       totalExposureAfterUsdt: Number(totalAfter.toFixed(4)),
+      ...(advisoryWarning ? { advisoryWarning } : {}),
     }
   }
 
@@ -403,6 +426,7 @@ export class RiskGuard {
     orderNotionalUsdt: number
     symbolExposureAfterUsdt: number
     totalExposureAfterUsdt: number
+    advisoryWarning?: string
   } {
     const cfg = this.config
     const now = input.now ?? Date.now()
@@ -431,11 +455,17 @@ export class RiskGuard {
       `硬风控拦截：杠杆 ${input.leverage}× 超过上限 ${cfg.maxLeverage}×`,
     )
 
-    if (cfg.maxDailyLossUsdt > 0) {
-      check(
-        input.dailyNetPnlUsdt > -cfg.maxDailyLossUsdt,
-        `硬风控熔断：当日累计净盈亏 ${input.dailyNetPnlUsdt.toFixed(2)} USDT 已触及亏损红线 -${cfg.maxDailyLossUsdt} USDT，禁止加仓`,
-      )
+    const isPaper = String(input.envKey || '').startsWith('paper:')
+    let advisoryWarning: string | undefined
+    if (this.isDailyLossTriggered(input.dailyNetPnlUsdt)) {
+      if (!isPaper) {
+        check(
+          false,
+          `硬风控熔断：当日累计净盈亏 ${input.dailyNetPnlUsdt.toFixed(2)} USDT 已触及亏损红线 -${cfg.maxDailyLossUsdt} USDT，禁止加仓`,
+        )
+      } else {
+        advisoryWarning = `[模拟盘日亏复盘提醒] 当日累计净盈亏 ${input.dailyNetPnlUsdt.toFixed(2)} USDT 已触及复盘阈值 -${cfg.maxDailyLossUsdt} USDT（模拟培养模式已放行加仓，请结合复盘审慎评估风险）`
+      }
     }
 
     const coolKey = `${input.envKey}:${sym}:${input.side}`
@@ -523,10 +553,12 @@ export class RiskGuard {
       orderNotionalUsdt: Number(orderNotional.toFixed(4)),
       symbolExposureAfterUsdt: Number(symbolAfter.toFixed(4)),
       totalExposureAfterUsdt: Number(totalAfter.toFixed(4)),
+      ...(advisoryWarning ? { advisoryWarning } : {}),
     }
   }
 
   validateModifyProtection(args: {
+    env?: 'paper' | 'live'
     side: 'LONG' | 'SHORT'
     entryPrice: number
     riskQty: string
@@ -539,10 +571,15 @@ export class RiskGuard {
     newTakeProfit?: number
     markPrice: number
     dailyNetPnlUsdt: number
-  }) {
+  }): { advisoryWarning?: string } {
     check(args.markPrice > 0, '无法获取有效标记价以校验新保护位')
     const cfg = this.config
-    const restricted = this.isCircuitBroken(args.dailyNetPnlUsdt)
+    const effEnv = args.env ?? 'live'
+    const restricted = this.isCircuitBroken(args.dailyNetPnlUsdt, effEnv)
+    let advisoryWarning: string | undefined
+    if (effEnv === 'paper' && this.isDailyLossTriggered(args.dailyNetPnlUsdt)) {
+      advisoryWarning = `[模拟盘日亏复盘提醒] 当日累计净盈亏 ${args.dailyNetPnlUsdt.toFixed(2)} USDT 已触及复盘阈值 -${cfg.maxDailyLossUsdt} USDT`
+    }
     if (args.newStopLoss != null) {
       check(Number.isFinite(args.newStopLoss) && args.newStopLoss > 0, '新止损价无效')
       if (args.side === 'LONG') {
@@ -594,6 +631,7 @@ export class RiskGuard {
       if (args.side === 'LONG') check(args.newTakeProfit > args.markPrice, '多单止盈价必须高于当前标记价')
       else check(args.newTakeProfit < args.markPrice, '空单止盈价必须低于当前标记价')
     }
+    return advisoryWarning ? { advisoryWarning } : {}
   }
 
   exceedsMergedHardRisk(args: {
@@ -645,5 +683,63 @@ export class RiskGuard {
       }
     }
     return { exceeded: false, reason: '' }
+  }
+
+  /**
+   * Computes the maximum compliant open quantity `safeQty` that strictly satisfies
+   * `maxRiskPerTradeUsdt` (including round-trip 5bps fee estimate), `maxSymbolExposureUsdt`, and `maxTotalExposureUsdt`,
+   * rounded down to `stepSize` while respecting `minQty` (avoiding un-closeable dust).
+   */
+  computeMaxSafeOpenQty(args: {
+    side: 'LONG' | 'SHORT'
+    currentQty: string
+    avgEntryPrice: number
+    stopLossPrice: number
+    markPrice: number
+    otherSymbolExposureUsdt?: number
+    stepSize: string
+    minQty: string
+  }): { safeQty: string; trimQty: string; flattenAll: boolean } {
+    const curQ = Decimal.max(0, new Decimal(args.currentQty || '0'))
+    if (curQ.lte(0)) return { safeQty: '0', trimQty: '0', flattenAll: false }
+
+    const cfg = this.config
+    const avgPx = new Decimal(args.avgEntryPrice > 0 ? args.avgEntryPrice : args.markPrice)
+    const sl = new Decimal(args.stopLossPrice)
+    const mark = new Decimal(args.markPrice > 0 ? args.markPrice : args.avgEntryPrice)
+    let maxQ = curQ
+
+    const lossPerUnit = args.side === 'LONG' ? avgPx.minus(sl) : sl.minus(avgPx)
+    if (cfg.maxRiskPerTradeUsdt > 0 && lossPerUnit.gt(0)) {
+      const perUnitWithFee = lossPerUnit.plus(avgPx.plus(sl).mul('0.0005'))
+      if (perUnitWithFee.gt(0)) {
+        maxQ = Decimal.min(maxQ, new Decimal(cfg.maxRiskPerTradeUsdt).div(perUnitWithFee))
+      }
+    }
+    if (cfg.maxSymbolExposureUsdt > 0 && mark.gt(0)) {
+      maxQ = Decimal.min(maxQ, new Decimal(cfg.maxSymbolExposureUsdt).div(mark))
+    }
+    if (cfg.maxTotalExposureUsdt > 0 && mark.gt(0)) {
+      const availTot = Decimal.max(0, new Decimal(cfg.maxTotalExposureUsdt).minus(args.otherSymbolExposureUsdt || 0))
+      maxQ = Decimal.min(maxQ, availTot.div(mark))
+    }
+
+    const step = new Decimal(args.stepSize && Number(args.stepSize) > 0 ? args.stepSize : '0.00000001')
+    const minQ = new Decimal(args.minQty && Number(args.minQty) > 0 ? args.minQty : step)
+    const flooredSafe = Decimal.max(0, maxQ.div(step).floor().mul(step))
+    if (flooredSafe.gte(curQ)) {
+      return { safeQty: curQ.toFixed(), trimQty: '0', flattenAll: false }
+    }
+    if (flooredSafe.lt(minQ)) {
+      return { safeQty: '0', trimQty: curQ.toFixed(), flattenAll: true }
+    }
+    const rawTrim = curQ.minus(flooredSafe)
+    const ceiledTrim = rawTrim.div(step).ceil().mul(step)
+    const effTrim = Decimal.max(minQ, ceiledTrim)
+    const remAfter = curQ.minus(effTrim)
+    if (remAfter.lt(minQ)) {
+      return { safeQty: '0', trimQty: curQ.toFixed(), flattenAll: true }
+    }
+    return { safeQty: remAfter.toFixed(), trimQty: effTrim.toFixed(), flattenAll: false }
   }
 }
