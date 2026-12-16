@@ -160,6 +160,7 @@ export class FillRecorder {
         this.ws?.terminate()
         return
       }
+      if ((this.api as any).isRateLimited?.()) return
       if (!this.ws && Date.now() - this.lastAttempt > 300000) void this.connect(n)
       void this.sync()
     }
@@ -256,6 +257,7 @@ export class FillRecorder {
     const n = this.epoch
     if (!this.valid(n)) return
     const manual = !!range || !!days
+    if (!manual && (this.api as any).isRateLimited?.()) return
     if (this.syncing) {
       if (!manual) return
       return new Promise<void>((resolve, reject) => {

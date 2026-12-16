@@ -360,7 +360,10 @@ export class PaperUmGateway implements UmExecutionPort {
       )
   }
 
-  async getAccountSnapshot(symbol?: string, _opts?: { includeDailyPnl?: boolean }): Promise<UmAccountSnapshot> {
+  async getAccountSnapshot(
+    symbol?: string,
+    _opts?: { includeDailyPnl?: boolean; includeOpenOrders?: boolean },
+  ): Promise<UmAccountSnapshot> {
     const symFilter = symbol ? symbol.trim().toUpperCase() : ''
     const balance = this.getBalance()
     const rawPos = this.loadPositions()

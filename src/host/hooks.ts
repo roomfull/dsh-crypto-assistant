@@ -397,19 +397,45 @@ export class HookEngine {
       oi: undefined,
     }
     try {
-      const port = this.resolvePort(env)
-      const q = await port.getMarketQuote(symbol)
-      const feedItem = this.feeds.item('um', symbol)
-      const markItem = this.feeds.currentMark(symbol)
-      const rawFunding = q.fundingRate ?? (markItem?.lastFundingRate != null ? Number(markItem.lastFundingRate) : undefined)
-      quote = {
-        lastPrice: q.lastPrice,
-        markPrice: q.markPrice,
-        bidPrice: q.bidPrice,
-        askPrice: q.askPrice,
-        change24h: Number(feedItem?.change ?? 0),
-        fundingRate: rawFunding != null && Number.isFinite(rawFunding) ? Number(rawFunding) : undefined,
-        oi: q.oi ?? (feedItem?.oi != null ? Number(feedItem.oi) : undefined),
+      if (env === 'paper') {
+        const port = this.resolvePort('paper')
+        const q = await port.getMarketQuote(symbol)
+        const feedItem = this.feeds.item('um', symbol)
+        const markItem = this.feeds.currentMark(symbol)
+        const rawFunding =
+          q.fundingRate ?? (markItem?.lastFundingRate != null ? Number(markItem.lastFundingRate) : undefined)
+        quote = {
+          lastPrice: q.lastPrice,
+          markPrice: q.markPrice,
+          bidPrice: q.bidPrice,
+          askPrice: q.askPrice,
+          change24h: Number(feedItem?.change ?? 0),
+          fundingRate: rawFunding != null && Number.isFinite(rawFunding) ? Number(rawFunding) : undefined,
+          oi: q.oi ?? (feedItem?.oi != null ? Number(feedItem.oi) : undefined),
+        }
+      } else {
+        // Live Hook evaluation uses zero-MCP direct public market streams so active monitoring never burns MCP rate-limit weight.
+        await this.feeds.start('um').catch(() => {})
+        const sym = symbol.trim().toUpperCase()
+        const bookTick = await this.feeds
+          .get('https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=' + encodeURIComponent(sym), 1500, true)
+          .catch(() => null)
+        const feedItem = this.feeds.item('um', sym)
+        const markItem = this.feeds.currentMark(sym)
+        const markPrice = Number(markItem?.markPrice ?? feedItem?.price ?? bookTick?.bidPrice ?? 0)
+        const lastPrice = Number(feedItem?.price ?? markPrice)
+        const realBid = Number(bookTick?.bidPrice ?? 0)
+        const realAsk = Number(bookTick?.askPrice ?? 0)
+        const rawFunding = markItem?.lastFundingRate != null ? Number(markItem.lastFundingRate) : undefined
+        quote = {
+          lastPrice,
+          markPrice,
+          bidPrice: realBid > 0 ? realBid : markPrice,
+          askPrice: realAsk > 0 ? realAsk : markPrice,
+          change24h: Number(feedItem?.change ?? 0),
+          fundingRate: rawFunding != null && Number.isFinite(rawFunding) ? rawFunding : undefined,
+          oi: feedItem?.oi != null ? Number(feedItem.oi) : undefined,
+        }
       }
     } catch {
       const t = this.feeds.item('um', symbol)

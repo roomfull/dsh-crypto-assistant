@@ -41,18 +41,22 @@ export function useData(op: string, args: Dict = {}, interval = 0, rev = 0) {
       timer: number
     const load = async () => {
       if (!op) return
+      let nextDelay = interval
       try {
         const data = await api(op, args)
         if (!stopped) set({ key, data })
       } catch (e) {
+        const errText = msg(e)
+        const isRateLimit = /-1003|限流|请求受限|Too many requests/i.test(errText)
+        if (isRateLimit && interval) nextDelay = Math.max(interval * 3, 45000)
         if (!stopped)
           set((old) => ({
             key,
-            error: msg(e),
-            data: old.key === key && !op.startsWith('account_') ? old.data : undefined,
+            error: errText,
+            data: old.key === key && (!op.startsWith('account_') || isRateLimit) ? old.data : undefined,
           }))
       }
-      if (!stopped && interval) timer = window.setTimeout(load, interval)
+      if (!stopped && interval) timer = window.setTimeout(load, nextDelay)
     }
     void load()
     return () => {

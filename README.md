@@ -50,7 +50,7 @@
 固定版本、免编译，且完全跳过安装期脚本执行（含模拟盘旧表 `update_time → updated_at` 与早期持仓 `created_at` 自动无损迁移，无需重置模拟盘；升级前建议先备份本地数据库）：
 
 ```sh
-dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.2.2/dsh-crypto-assistant-3.2.2.tgz --ignore-scripts
+dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.2.4/dsh-crypto-assistant-3.2.4.tgz --ignore-scripts
 ```
 
 ### 方式二：直接从 GitHub 仓库一键安装
@@ -146,14 +146,14 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 
 ## 源码构建与自动化验证
 
-3.2.3 将「提醒 → AI 唤醒与计划」中的 Hook 按监控中、已暂停和历史记录分组。历史显示总数和最近 30 条，保留其余记录。展开卡片可核对提示词、原始条件、最近求值和所属会话。下方示例适用于本地构建包。
+3.2.4 修复实盘模式后台高频高权重快照轮询触发币安 MCP `-1003` 限流封禁的问题（新增 `-1003` 解封时间解析与本地只读短路熔断器、持仓模式缓存、空仓无挂单轻量巡检及实盘 Hook 零 MCP 公共行情直连，后台 MCP 权重降低约 99%），支持 10 USDT 起自定义本金重置模拟盘，并将「提醒 → AI 唤醒与计划」中的 Hook 按监控中、已暂停和历史记录分组展示。下方示例适用于本地构建包。
 
 ```sh
 npm ci
 npm run check        # 依次执行 TypeScript 类型检查、离线单测、前后台构建与隔离环境冒烟测试
-npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.3.tgz
+npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.4.tgz
 # 退出 DeepSeek Harness 后安装本地构建
-dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.2.3.tgz" --offline --ignore-scripts
+dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.2.4.tgz" --offline --ignore-scripts
 ```
 
 如已安装 Playwright，可用 `node scripts/check-hook-panel.cjs` 离线检查提醒页。可选环境变量 `CHROME_BIN` 指定浏览器路径，`HOOK_PREVIEW_DIR` 指定已有截图目录。

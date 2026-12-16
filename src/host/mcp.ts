@@ -204,6 +204,54 @@ export class BinanceMcp {
   readonly interactions = new Map<string, { view: Dict; finish: (r: ElicitResult) => void }>()
   onFailure?: (record: Dict) => void
   readonly recent = new Map<string, Dict>()
+  private rateLimitedUntil = 0
+  private rateLimitReason = ''
+
+  isRateLimited(now = Date.now()): boolean {
+    return now < this.rateLimitedUntil
+  }
+
+  rateLimitInfo(now = Date.now()) {
+    const active = now < this.rateLimitedUntil
+    return {
+      active,
+      until: active ? this.rateLimitedUntil : 0,
+      remainingMs: active ? Math.max(0, this.rateLimitedUntil - now) : 0,
+      reason: active ? this.rateLimitReason : '',
+    }
+  }
+
+  private noteRateLimitFromDiagnostic(info: Dict, now = Date.now()) {
+    const raw = String(info.rawError ?? info.reason ?? '')
+    const is1003 =
+      String(info.code ?? '') === '-1003' ||
+      String(info.businessCode ?? '') === '-1003' ||
+      /"code"\s*:\s*-1003|Way too many requests|Too many requests/i.test(raw)
+    if (!is1003) return
+    const banMatch = /banned until\s+(\d{10,16})/i.exec(raw)
+    let targetUntil = now + 45_000
+    if (banMatch) {
+      const parsed = Number(banMatch[1])
+      if (Number.isFinite(parsed) && parsed > now) {
+        targetUntil = parsed + 2_000
+      }
+    }
+    if (targetUntil > this.rateLimitedUntil) {
+      this.rateLimitedUntil = targetUntil
+    }
+    this.rateLimitReason = sanitizeMessage(String(info.reason || '请求受限 · -1003'))
+  }
+
+  private assertReadNotRateLimited(now = Date.now()) {
+    if (now >= this.rateLimitedUntil) return
+    const recoverStr = new Date(this.rateLimitedUntil).toLocaleTimeString('zh-CN', { hour12: false })
+    throw new ExchangeError(
+      '-1003',
+      `币安 MCP 限流保护冷却中（预计 ${recoverStr} 恢复），已自动暂停只读轮询以防延长封禁`,
+      false,
+      this.rateLimitReason,
+    )
+  }
 
   private async ask(params: Dict, signal?: AbortSignal): Promise<ElicitResult> {
     const id = randomUUID()
@@ -356,6 +404,7 @@ export class BinanceMcp {
       lastRefresh: this.lastRefresh,
       refreshError: this.refreshError,
       interaction: this.interaction,
+      rateLimit: this.rateLimitInfo(),
     }
   }
   private hold(client: Client) {
@@ -721,6 +770,7 @@ export class BinanceMcp {
     this.recent.clear()
   }
   async read(name: string, args: Dict = {}, timeoutMs?: number) {
+    this.assertReadNotRateLimited()
     if (!this.ready && this.grant) await this.ensureAuthorization()
     const entry = this.catalog.get(name)
     if (entry.internal) throw Error('未开放此工具')
@@ -729,6 +779,7 @@ export class BinanceMcp {
   }
   // Private stream lifecycle is not exposed through the native-tool gateway.
   async userStream(keep = false): Promise<string> {
+    this.assertReadNotRateLimited()
     const name = keep ? 'futures_usds.keepaliveUserDataStream' : 'futures_usds.startUserDataStream'
     const client = this.conn,
       epoch = this.generation
@@ -748,6 +799,7 @@ export class BinanceMcp {
       return key
     } catch (e) {
       const info = diagnostic(e, [this.grant?.access_token, this.grant?.refresh_token])
+      this.noteRateLimitFromDiagnostic(info)
       throw transportError({ ...info, reason: '账户推送不可用 · ' + info.reason })
     } finally {
       release()
@@ -854,8 +906,10 @@ export class BinanceMcp {
       this.recent.set(name, { ts, ms: Date.now() - ts, status: '返回成功' })
       return result
     } catch (e) {
+      const diag = diagnostic(e, known)
+      this.noteRateLimitFromDiagnostic(diag, ts)
       try {
-        this.onFailure?.({ ts, ms: Date.now() - ts, name, ...diagnostic(e, known) })
+        this.onFailure?.({ ts, ms: Date.now() - ts, name, ...diag })
       } catch {}
       if (epoch === this.generation)
         this.recent.set(name, { ts, ms: Date.now() - ts, status: sanitizeMessage(String(e)) })
@@ -880,6 +934,8 @@ export class BinanceMcp {
     this.staged = undefined
     this.renewalError = ''
     this.retryAfter = 0
+    this.rateLimitedUntil = 0
+    this.rateLimitReason = ''
     for (const c of this.inFlight.keys()) void c.close().catch(() => {})
     this.account = ''
     this.resetCatalog()

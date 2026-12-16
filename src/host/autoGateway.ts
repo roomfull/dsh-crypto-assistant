@@ -112,7 +112,10 @@ export interface UmExecutionPort {
   readonly env: 'paper' | 'live'
   accountKey(): string
   getMarketQuote(symbol: string): Promise<UmMarketQuote>
-  getAccountSnapshot(symbol?: string, opts?: { includeDailyPnl?: boolean }): Promise<UmAccountSnapshot>
+  getAccountSnapshot(
+    symbol?: string,
+    opts?: { includeDailyPnl?: boolean; includeOpenOrders?: boolean },
+  ): Promise<UmAccountSnapshot>
   getSymbolLeverage(symbol: string): Promise<number>
   ensureLeverage(symbol: string, leverage: number): Promise<number>
   placeEntryOrder(req: {
@@ -189,6 +192,8 @@ export class LiveUmGateway implements UmExecutionPort {
     { until: number; stepSize: string; tickSize: string; minQty: string; minNotional: number; rulesVerified?: boolean }
   >()
   private incomeCache: { key: string; until: number; value: number } | null = null
+  private posModeCache: { uid: string; hedgeMode: boolean; until: number } | null = null
+  private snapshotInFlight = new Map<string, Promise<UmAccountSnapshot>>()
 
   constructor(
     private readonly api: Gateway & { ready?: boolean },
@@ -199,6 +204,26 @@ export class LiveUmGateway implements UmExecutionPort {
 
   invalidateIncomeCache() {
     this.incomeCache = null
+  }
+
+  invalidateCaches() {
+    this.incomeCache = null
+    this.posModeCache = null
+  }
+
+  private async getCachedHedgeMode(uid: string): Promise<boolean> {
+    const now = Date.now()
+    if (this.posModeCache && this.posModeCache.uid === uid && this.posModeCache.until > now) {
+      return this.posModeCache.hedgeMode
+    }
+    const modeRes = await this.api.read('futures_usds.getCurrentPositionMode', {}, 6000)
+    check(
+      modeRes && [true, false, 'true', 'false'].includes(modeRes.dualSidePosition),
+      '无法核实账户持仓模式（单向/双向），已拒绝实盘操作',
+    )
+    const hedgeMode = String(modeRes.dualSidePosition) === 'true'
+    this.posModeCache = { uid, hedgeMode, until: now + 300_000 }
+    return hedgeMode
   }
 
   /**
@@ -451,77 +476,95 @@ export class LiveUmGateway implements UmExecutionPort {
    * When `opts?.includeDailyPnl === false` (used strictly for existing position protection & reconciliation),
    * skips `getIncomeHistory` so temporary income-endpoint throttling never blocks re-attaching stop-losses.
    */
-  async getAccountSnapshot(symbol?: string, opts?: { includeDailyPnl?: boolean }): Promise<UmAccountSnapshot> {
-    const { uid } = this.assertAuthorized(false)
+  getAccountSnapshot(
+    symbol?: string,
+    opts?: { includeDailyPnl?: boolean; includeOpenOrders?: boolean },
+  ): Promise<UmAccountSnapshot> {
+    let uid: string
+    try {
+      uid = this.assertAuthorized(false).uid
+    } catch (e) {
+      return Promise.reject(e)
+    }
     const sym = symbol ? symbol.trim().toUpperCase() : undefined
-    const symArgs = sym ? { symbol: sym } : {}
     const includeDailyPnl = opts?.includeDailyPnl !== false
+    const includeOpenOrders = opts?.includeOpenOrders !== false
+    const flightKey = `${uid}:${sym || '*'}:${includeDailyPnl ? 1 : 0}:${includeOpenOrders ? 1 : 0}`
+    const existingFlight = this.snapshotInFlight.get(flightKey)
+    if (existingFlight) return existingFlight
 
-    const [modeRes, balancesRes, posRes, openRes, algoRes, realizedTodayUsdt] = await Promise.all([
-      this.api.read('futures_usds.getCurrentPositionMode', {}, 6000),
-      this.api.read('futures_usds.futuresAccountBalanceV3', {}, 6000),
-      this.api.read('futures_usds.positionInformationV3', symArgs, 6000),
-      this.api.read('futures_usds.currentAllOpenOrders', symArgs, 6000),
-      this.api.catalog.entries.has('futures_usds.currentAllAlgoOpenOrders')
-        ? this.api.read('futures_usds.currentAllAlgoOpenOrders', symArgs, 6000)
-        : Promise.resolve([]),
-      includeDailyPnl ? this.fetchExchangeDailyRealizedUsdt(uid) : Promise.resolve(0),
-    ])
+    const task = (async (): Promise<UmAccountSnapshot> => {
+      const symArgs = sym ? { symbol: sym } : {}
+      const [hedgeMode, balancesRes, posRes, openRes, algoRes, realizedTodayUsdt] = await Promise.all([
+        this.getCachedHedgeMode(uid),
+        this.api.read('futures_usds.futuresAccountBalanceV3', {}, 6000),
+        this.api.read('futures_usds.positionInformationV3', symArgs, 6000),
+        includeOpenOrders ? this.api.read('futures_usds.currentAllOpenOrders', symArgs, 6000) : Promise.resolve([]),
+        includeOpenOrders && this.api.catalog.entries.has('futures_usds.currentAllAlgoOpenOrders')
+          ? this.api.read('futures_usds.currentAllAlgoOpenOrders', symArgs, 6000)
+          : Promise.resolve([]),
+        includeDailyPnl ? this.fetchExchangeDailyRealizedUsdt(uid) : Promise.resolve(0),
+      ])
 
-    check(
-      modeRes && [true, false, 'true', 'false'].includes(modeRes.dualSidePosition),
-      '无法核实账户持仓模式（单向/双向），已拒绝实盘操作',
-    )
-    const hedgeMode = String(modeRes.dualSidePosition) === 'true'
-    const balances = rows(balancesRes, ['balances', 'assets'])
-    const usdtRow = balances.find((b) => b.asset === 'USDT') ?? balances[0] ?? {}
-    const walletBalance = Number(usdtRow.balance ?? usdtRow.walletBalance ?? 0)
-    const availableUsdt = Number(usdtRow.availableBalance ?? usdtRow.free ?? walletBalance)
+      const balances = rows(balancesRes, ['balances', 'assets'])
+      const usdtRow = balances.find((b) => b.asset === 'USDT') ?? balances[0] ?? {}
+      const walletBalance = Number(usdtRow.balance ?? usdtRow.walletBalance ?? 0)
+      const availableUsdt = Number(usdtRow.availableBalance ?? usdtRow.free ?? walletBalance)
 
-    const rawPos = rows(posRes, ['positions'])
-    const positions: UmPosition[] = []
-    let unrealizedPnlUsdt = 0
-    let targetSymbolLeverage = 0
-    for (const p of rawPos) {
-      if (sym && p.symbol === sym && Number.isSafeInteger(Number(p.leverage)) && Number(p.leverage) > 0) {
-        targetSymbolLeverage = Number(p.leverage)
+      const rawPos = rows(posRes, ['positions'])
+      const positions: UmPosition[] = []
+      let unrealizedPnlUsdt = 0
+      let targetSymbolLeverage = 0
+      for (const p of rawPos) {
+        if (sym && p.symbol === sym && Number.isSafeInteger(Number(p.leverage)) && Number(p.leverage) > 0) {
+          targetSymbolLeverage = Number(p.leverage)
+        }
+        const amt = new Decimal(p.positionAmt ?? 0)
+        if (!amt.isFinite() || amt.isZero()) continue
+        const side = amt.gt(0) ? 'LONG' : 'SHORT'
+        const upnl = Number(p.unRealizedProfit ?? 0)
+        unrealizedPnlUsdt += upnl
+        positions.push({
+          symbol: String(p.symbol),
+          side,
+          qty: amt.abs().toFixed(),
+          entryPrice: Number(p.entryPrice ?? 0),
+          markPrice: Number(p.markPrice ?? p.entryPrice ?? 0),
+          unrealizedPnl: upnl,
+          leverage: Number(p.leverage ?? 1),
+        })
       }
-      const amt = new Decimal(p.positionAmt ?? 0)
-      if (!amt.isFinite() || amt.isZero()) continue
-      const side = amt.gt(0) ? 'LONG' : 'SHORT'
-      const upnl = Number(p.unRealizedProfit ?? 0)
-      unrealizedPnlUsdt += upnl
-      positions.push({
-        symbol: String(p.symbol),
-        side,
-        qty: amt.abs().toFixed(),
-        entryPrice: Number(p.entryPrice ?? 0),
-        markPrice: Number(p.markPrice ?? p.entryPrice ?? 0),
-        unrealizedPnl: upnl,
-        leverage: Number(p.leverage ?? 1),
-      })
+
+      const openOrders = includeOpenOrders ? rows(openRes, ['orders']).map((o) => this.normalizeOrder(o, false)) : []
+      const openAlgoOrders = includeOpenOrders ? rows(algoRes, ['orders']).map((o) => this.normalizeOrder(o, true)) : []
+
+      const equityUsdt = walletBalance + unrealizedPnlUsdt
+      const dailyNetPnlUsdt = realizedTodayUsdt + unrealizedPnlUsdt
+
+      return {
+        env: 'live',
+        accountKey: 'live:uid:' + uid,
+        equityUsdt,
+        availableUsdt,
+        unrealizedPnlUsdt,
+        realizedTodayUsdt,
+        dailyNetPnlUsdt,
+        hedgeMode,
+        defaultLeverage: targetSymbolLeverage || Math.min(3, this.risk.config.maxLeverage),
+        positions,
+        openOrders,
+        openAlgoOrders,
+      }
+    })()
+    const clearFlight = () => {
+      if (this.snapshotInFlight.get(flightKey) === task) {
+        this.snapshotInFlight.delete(flightKey)
+      }
     }
+    task.then(clearFlight, clearFlight)
 
-    const openOrders = rows(openRes, ['orders']).map((o) => this.normalizeOrder(o, false))
-    const openAlgoOrders = rows(algoRes, ['orders']).map((o) => this.normalizeOrder(o, true))
-
-    const equityUsdt = walletBalance + unrealizedPnlUsdt
-    const dailyNetPnlUsdt = realizedTodayUsdt + unrealizedPnlUsdt
-
-    return {
-      env: 'live',
-      accountKey: 'live:uid:' + uid,
-      equityUsdt,
-      availableUsdt,
-      unrealizedPnlUsdt,
-      realizedTodayUsdt,
-      dailyNetPnlUsdt,
-      hedgeMode,
-      defaultLeverage: targetSymbolLeverage || Math.min(3, this.risk.config.maxLeverage),
-      positions,
-      openOrders,
-      openAlgoOrders,
-    }
+    this.snapshotInFlight.set(flightKey, task)
+    return task
   }
 
   async ensureLeverage(symbol: string, leverage: number): Promise<number> {

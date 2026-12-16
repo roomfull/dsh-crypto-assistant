@@ -309,6 +309,17 @@ function QuantAuthSettings({
           AI 自主 · 实盘
         </button>
       </div>
+      {status.rateLimit?.active && (
+        <div className="card bnStack" role="status">
+          <b className="warn">
+            ⏳ 币安 MCP 限流保护冷却中（预计{' '}
+            {new Date(status.rateLimit.until).toLocaleTimeString('zh-CN', { hour12: false })} 自动恢复）
+          </b>
+          <small>
+            后台只读轮询已自动静默，不再重复发送请求延长封禁；已有交易所止损单与平仓/撤单保护通道不受影响。
+          </small>
+        </div>
+      )}
       {modeBlock && (
         <div className="card bnStack" role="alert">
           <b className="warn">
@@ -806,7 +817,7 @@ export function Account(ctx: Context & { inline?: boolean }) {
   const { data: d, error } = useData(
     kind === 'records' || !status.connected ? '' : base ? 'account_overview' : 'account_orders',
     { market: m, ...(base ? {} : { symbol: s, kind }) },
-    base || kind === 'open' ? 14000 : 60000,
+    base || kind === 'open' ? 30000 : 60000,
     rev,
   )
   const open = useData(

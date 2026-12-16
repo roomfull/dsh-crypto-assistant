@@ -180,9 +180,10 @@ export class Assistant {
     void this.plans.tick().catch(() => {})
     void this.hooks.tick().catch(() => {})
     const now = Date.now()
-    if (this.risk.config.mode === 'live' && this.api.ready && !this.recorder.state.stream) {
-      // P1-9: 10s fallback polling when private stream is disconnected (both plans AND standalone order hooks)
-      if (now - this.lastFallbackReconcile >= 10_000) {
+    const liveRateLimited = this.risk.config.mode === 'live' && this.api.isRateLimited(now)
+    if (this.risk.config.mode === 'live' && this.api.ready && !this.recorder.state.stream && !liveRateLimited) {
+      // P1-9: 15s fallback polling when private stream is disconnected (both plans AND standalone order hooks)
+      if (now - this.lastFallbackReconcile >= 15_000) {
         this.lastFallbackReconcile = now
         this.lastRoutineReconcile = now
         void this.plans.reconcileActiveEnv().catch(() => {})
@@ -190,10 +191,11 @@ export class Assistant {
       }
     } else if (
       this.risk.config.mode !== 'manual' &&
+      !liveRateLimited &&
       (this.risk.config.mode === 'paper' || this.api.ready) &&
-      now - this.lastRoutineReconcile >= 30_000
+      now - this.lastRoutineReconcile >= (this.risk.config.mode === 'live' ? 120_000 : 30_000)
     ) {
-      // P0-9: Continuous 30s health-check reconciliation even while private stream is connected
+      // P0-9: Continuous health-check reconciliation even while private stream is connected
       this.lastRoutineReconcile = now
       void this.plans.reconcileActiveEnv().catch(() => {})
     }
@@ -219,6 +221,7 @@ export class Assistant {
     }
     this.recorder.onOrderEvent = (ev) => {
       this.liveUm.invalidateIncomeCache()
+      this.plans.notifyLiveStreamActivity()
       void this.plans.handleOrderEvent(ev).catch(() => {})
       try {
         this.hooks.handleOrderEvent(ev)
@@ -226,7 +229,8 @@ export class Assistant {
     }
     this.recorder.onAccountUpdate = () => {
       this.liveUm.invalidateIncomeCache()
-      if (this.risk.config.mode === 'live') {
+      this.plans.notifyLiveStreamActivity()
+      if (this.risk.config.mode === 'live' && !this.api.isRateLimited()) {
         void this.plans.reconcileActiveEnv().catch(() => {})
       }
     }

@@ -179,7 +179,15 @@ export class TradePlanManager {
   private seenEmptySnapRefs = new WeakSet<object>()
   private emptySnapCounts = new Map<string, number>()
   private lastLiveDailyLossCheckAt = 0
+  private lastLiveUnownedScanAt = 0
+  private lastLivePlanPatrolAt = new Map<string, number>()
   private ticking = false
+
+  notifyLiveStreamActivity() {
+    this.lastLiveDailyLossCheckAt = 0
+    this.lastLiveUnownedScanAt = 0
+    this.lastLivePlanPatrolAt.clear()
+  }
   onWakeNotice?: (notice: PlanWakeNotice) => void
   onAlert?: (text: string) => void
 
@@ -7129,7 +7137,9 @@ export class TradePlanManager {
    */
   private async scanUnownedPositionsAndReclaim(port: UmExecutionPort): Promise<number> {
     const accountKey = port.accountKey()
-    const snap = await port.getAccountSnapshot(undefined, { includeDailyPnl: false }).catch(() => null)
+    const snap = await port
+      .getAccountSnapshot(undefined, { includeDailyPnl: false, includeOpenOrders: false })
+      .catch(() => null)
     if (!snap) return 0
 
     // Clean up foreign position records for symbols/sides that are now flat on the exchange
@@ -7555,8 +7565,15 @@ export class TradePlanManager {
         const accountKey = port.accountKey()
         let active = this.listPlans({ env: port.env, accountKey, activeOnly: true })
         if (!active.length) {
-          await this.scanUnownedPositionsAndReclaim(port).catch(() => {})
-          active = this.listPlans({ env: port.env, accountKey, activeOnly: true })
+          const shouldScanUnowned =
+            port.env === 'paper' ||
+            this.lastLiveUnownedScanAt === 0 ||
+            Math.abs(now - this.lastLiveUnownedScanAt) >= 60_000
+          if (shouldScanUnowned) {
+            if (port.env === 'live') this.lastLiveUnownedScanAt = now
+            await this.scanUnownedPositionsAndReclaim(port).catch(() => {})
+            active = this.listPlans({ env: port.env, accountKey, activeOnly: true })
+          }
         }
 
         // Aligned A2 (`R8-Item5`): Patrol floating + realized daily net PnL (`dailyNetPnlUsdt <= -maxDailyLossUsdt`)
@@ -7564,12 +7581,17 @@ export class TradePlanManager {
         if (cfg.maxDailyLossUsdt > 0) {
           const dayKey = utc8DayKey(now)
           const alreadyNotified = this.store.get<boolean>(`dailyLossReviewNotified:${accountKey}:${dayKey}`, false)
+          const liveDailyIntervalMs = active.length > 0 ? 30_000 : 120_000
           const shouldCheckDaily =
             !alreadyNotified &&
-            (port.env === 'paper' || now - this.lastLiveDailyLossCheckAt >= 15_000)
+            (port.env === 'paper' ||
+              this.lastLiveDailyLossCheckAt === 0 ||
+              Math.abs(now - this.lastLiveDailyLossCheckAt) >= liveDailyIntervalMs)
           if (shouldCheckDaily) {
             if (port.env === 'live') this.lastLiveDailyLossCheckAt = now
-            const dailySnap = await port.getAccountSnapshot(undefined, { includeDailyPnl: true }).catch(() => null)
+            const dailySnap = await port
+              .getAccountSnapshot(undefined, { includeDailyPnl: true, includeOpenOrders: false })
+              .catch(() => null)
             if (dailySnap && this.risk.isDailyLossTriggered(dailySnap.dailyNetPnlUsdt)) {
               const refPlan = active.find((ap) => ap.sessionId) || active[0]
               const refSymbol = refPlan?.symbol || dailySnap.positions[0]?.symbol || 'ACCOUNT'
@@ -7631,15 +7653,26 @@ export class TradePlanManager {
                 },
               })
             } catch {}
-          } else if (
-            refreshed.status === 'RECONCILING' ||
-            refreshed.status === 'PROTECTING' ||
-            (refreshed.status === 'PROTECTED' && now - refreshed.updatedAt >= 15_000) ||
-            (refreshed.status === 'ENTRY_WORKING' && now - refreshed.updatedAt >= 15_000)
-          ) {
-            await this.reconcileSinglePlan(refreshed.planId, port).catch(() => {})
+          } else {
+            const lastPatrol = this.lastLivePlanPatrolAt.get(refreshed.planId) ?? 0
+            const urgentState = refreshed.status === 'RECONCILING' || refreshed.status === 'PROTECTING'
+            const livePatrolDue =
+              port.env === 'paper' || urgentState || lastPatrol === 0 || Math.abs(now - lastPatrol) >= 30_000
+            if (
+              livePatrolDue &&
+              (urgentState ||
+                (refreshed.status === 'PROTECTED' && now - refreshed.updatedAt >= 15_000) ||
+                (refreshed.status === 'ENTRY_WORKING' && now - refreshed.updatedAt >= 15_000))
+            ) {
+              await this.reconcileSinglePlan(refreshed.planId, port).catch(() => {})
+            }
+            if (livePatrolDue || Boolean(refreshed.riskBreachReason)) {
+              if (port.env === 'live' && livePatrolDue) {
+                this.lastLivePlanPatrolAt.set(refreshed.planId, now)
+              }
+              await this.evaluatePassivePlanRisk(refreshed.planId, port).catch(() => {})
+            }
           }
-          await this.evaluatePassivePlanRisk(refreshed.planId, port).catch(() => {})
         }
       }
     } finally {
