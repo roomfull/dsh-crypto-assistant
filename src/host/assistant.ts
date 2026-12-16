@@ -523,7 +523,7 @@ export class Assistant {
               qCfg.mode === 'manual'
                 ? []
                 : this.plans.listPlans({ env: activeEnv, accountKey: activeAccountKey, activeOnly: true, limit: 20 }),
-            hooks: this.hooks.listHooks({ env: activeEnv, accountKey: activeAccountKey, limit: 30 }),
+            ...this.hooks.panelHooks(activeEnv, activeAccountKey),
             outbox: this.hooks.listOutbox({ limit: 15 }),
             sessionTokens: this.hooks.getSessionTokenSummary(),
           },

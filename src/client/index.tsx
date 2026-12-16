@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { type Dict, intervalLabel, periods, msg } from '../shared/model'
 import { type Context, Wait, Options, api, useData, fmt, signed, tone, time, compact } from './shared'
+import { HookList } from './HookList'
 import { ResearchPanel } from './research'
 import { Quotes } from './quotes'
 import { Account, Trade, Settings } from './trading'
@@ -258,13 +259,12 @@ function News({ rev, nav }: Context) {
     </>
   )
 }
-function Alerts({ m, s, run, status, go }: Context) {
+function Alerts({ m, s, run, status, statusError, go }: Context) {
   const [tab, setTab] = useState<'hooks' | 'alerts'>('hooks')
   const [rule, R] = useState('above'),
     [threshold, T] = useState('')
   const qMode = status.quant?.mode || 'manual'
   const plans: Dict[] = status.quantSummary?.activePlans ?? []
-  const hooks: Dict[] = status.quantSummary?.hooks ?? []
   const outbox: Dict[] = status.quantSummary?.outbox ?? []
   const sessionTokens: Dict[] = status.quantSummary?.sessionTokens ?? []
 
@@ -344,34 +344,14 @@ function Alerts({ m, s, run, status, go }: Context) {
             </div>
           ))}
 
-          <b>零 Token 唤醒哨兵 (Hooks) · {hooks.filter((h) => h.status === 'active').length} 盯盘中</b>
-          {!hooks.length && <small className="quiet">Agent 尚未注册唤醒 Hook</small>}
-          {hooks.map((h) => (
-            <div className="card bnStack" key={h.id}>
-              <div className="between">
-                <b>
-                  {h.symbol} · {h.kind.toUpperCase()} ({h.interval})
-                </b>
-                <span className="bnTag">{h.status}</span>
-              </div>
-              <small>{h.prompt}</small>
-              {h.lastEvalDetail && <small className="quiet">最近求值: {h.lastEvalDetail}</small>}
-              <div className="row">
-                {h.status === 'active' ? (
-                  <button className="sub" onClick={() => run(() => api('hook_manage', { action: 'pause', id: h.id }))}>
-                    暂停
-                  </button>
-                ) : h.status === 'paused' ? (
-                  <button className="sub" onClick={() => run(() => api('hook_manage', { action: 'resume', id: h.id }))}>
-                    恢复
-                  </button>
-                ) : null}
-                <button className="sub" onClick={() => run(() => api('hook_manage', { action: 'remove', id: h.id }))}>
-                  移除
-                </button>
-              </div>
-            </div>
-          ))}
+          <HookList
+            key={qMode + '/' + (status.quant?.boundLiveUid ?? '')}
+            hooks={status.quantSummary?.hooks}
+            historyCount={status.quantSummary?.hookHistoryCount}
+            stale={Boolean(statusError)}
+            manual={qMode === 'manual'}
+            run={run}
+          />
 
           {sessionTokens.length > 0 && (
             <div className="card bnStack">
@@ -560,6 +540,7 @@ export function Panel({ initial = '' }: { initial?: string }) {
     m: nav.market,
     s: nav.symbol,
     status: status || {},
+    statusError: error,
     go,
     nav,
     run,

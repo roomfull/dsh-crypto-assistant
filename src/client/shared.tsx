@@ -4,6 +4,7 @@ export type Context = {
   m: Market | 'cm'
   s: string
   status: Dict
+  statusError?: string
   go: (page: string, options?: Dict) => void
   nav: Dict
   run: (fn: () => Promise<any>, label?: string) => Promise<void>

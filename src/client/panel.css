@@ -1336,3 +1336,162 @@
   background: var(--bg);
   color: var(--ink);
 }
+
+/* Hook monitor */
+.bna .hookList {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 5px;
+}
+.bna .hookHeading b {
+  font-size: 14px;
+}
+.bna .hookHeading svg,
+.bna .hookHeading span {
+  color: var(--green);
+}
+.bna .hookHeading span,
+.bna .hookRule div,
+.bna .hookMeta,
+.bna .hookLast,
+.bna .hookActions button,
+.bna .hookDetail {
+  font-size: 12px;
+}
+.bna .hookCard {
+  padding: 12px 13px 7px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+}
+.bna .hookCard b {
+  font-size: 14px;
+}
+.bna .hookBadge,
+.bna .hookKind,
+.bna .hookGroups summary span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--dim);
+  padding: 2px 7px;
+  font-weight: 550;
+}
+.bna .hookBadge {
+  border-radius: 12px;
+  padding: 3px 9px;
+}
+.bna .hookBadge::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.bna .hookBadge[data-status='active'] {
+  color: var(--green);
+  background: var(--tint);
+}
+.bna .hookBadge[data-status='paused'] {
+  color: var(--highlight);
+  background: var(--gold);
+}
+.bna .hookRule {
+  margin: 8px 0 7px;
+}
+.bna .hookRule strong {
+  font-weight: 550;
+}
+.bna .hookRule div {
+  margin-top: 2px;
+}
+.bna .hookMeta,
+.bna .hookMeta span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.bna .hookMeta,
+.bna .hookLast {
+  color: var(--dim);
+}
+.bna .hookMeta span + span::before {
+  content: '·';
+}
+.bna .hookLast {
+  margin-top: 2px;
+}
+.bna .hookActions {
+  margin-top: 9px;
+  padding-top: 5px;
+  border-top: 1px solid var(--line);
+  gap: 4px;
+}
+.bna .hookActions button {
+  gap: 4px;
+  color: var(--dim);
+  padding: 5px 7px;
+  border: none;
+  border-radius: 6px;
+}
+.bna .hookActions > button {
+  margin-left: -6px;
+  color: var(--green);
+}
+.bna .hookActions .row {
+  gap: 3px;
+}
+.bna .hookActions .row button:last-child:hover {
+  color: var(--red);
+}
+.bna .hookGroups summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+}
+.bna .hookGroups summary::-webkit-details-marker {
+  display: none;
+}
+.bna .hookGroups summary svg {
+  color: var(--dim);
+}
+.bna .hookGroups summary svg:last-child {
+  margin-left: auto;
+}
+.bna .hookGroups details[open] > summary svg:last-child,
+.bna .hookActions button[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.bna .hookGroups small {
+  display: block;
+  color: var(--dim);
+}
+.bna .hookDetail {
+  margin: 6px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.bna .hookDetail b {
+  display: block;
+  margin: 8px 0 4px;
+  font-size: 12px;
+}
+.bna .hookDetail dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 12px;
+  margin: 10px 0 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+}
+.bna .hookDetail dt {
+  color: var(--dim);
+}
+.bna .hookDetail dd {
+  margin: 0;
+}

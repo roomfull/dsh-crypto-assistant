@@ -27,4 +27,4 @@ account_overview 和 account_orders 提供币安已登录实盘账户摘要；�
 ## 策略研究
 
 使用助手自带的研究工具：market_smc、market_score、market_history、strategy_library、strategy_backtest、strategy_performance 和 research_job。先确定完整交易对和市场，未指定时默认 um、15m。
-- strategy_backtest 支持传 market、symbol、from、to 和 version 或 config（含 `splitPct` 划分样本内与未参与调优的样本外窗口），按实际历史行情顺跑并在 warnings 中报告数据缺口。研究结果不自动触发交易；策略升级须先完成样本外回测与 Paper 实时模拟验证。
+- strategy_backtest 支持传 market、symbol、from、to 和 version 或 config（含 `splitPct` 划分样本内与未参与调优的样本外窗口），按实际历史行情顺跑并在 warnings 中报告数据缺口。研究结果不自动触发交易。默认建议规则策略升级前完成样本外回测与 Paper 实时模拟验证；若专属工作区已明确约定主观或混合策略的前向验证与实验归档方式，遵循该工作区约定并记录验证依据。所有交易仍须严格遵守用户授权模式与插件硬风控。

@@ -311,3 +311,114 @@ test('[P1-4] 修改策略文件后历史已开仓计划仍锁定原 strategyHash
   const decisionsJsonl = readFileSync(join(wsDir, 'records', 'decisions.jsonl'), 'utf8').trim().split('\n')
   assert.equal(decisionsJsonl.length, 4)
 })
+
+test('[V3-1 & V3-2] 40U 模拟本金重置与分级防插队投递：SIGNAL/RESEARCH 忙时排队合并、TRADE/CRITICAL 忙时即时穿透', async (t) => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'dsh-ws-v3-'))
+  const store = new Store(join(wsDir, 'v3.sqlite'))
+  const feeds = new Feeds(store, async () => [])
+  const risk = new RiskGuard(store)
+  risk.updateFromPanel({ mode: 'paper', cooldownMs: 0, workspacePath: wsDir }, { connected: false })
+  const mirror = new WorkspaceMirror(store, () => wsDir)
+  const paper = new PaperUmGateway(store, feeds)
+  const plans = new TradePlanManager(store, risk, mirror, () => paper)
+  const hooks = new HookEngine(store, feeds, risk, plans, mirror, () => paper, undefined, 20)
+
+  t.after(() => {
+    hooks.shutdown()
+    feeds.stop()
+    store.close()
+    rmSync(wsDir, { recursive: true, force: true })
+  })
+
+  // 1) Paper reset supports 40 USDT (down to 10 USDT) and rejects < 10 USDT
+  assert.throws(() => paper.reset(5), /10 至 1亿/)
+  const snap40 = await paper.reset(40)
+  assert.equal(snap40.equityUsdt, 40)
+  assert.equal(snap40.availableUsdt, 40)
+
+  // 2) Bind host context with a busy running session
+  const delivered: any[] = []
+  const liveAgent: any = {
+    id: 'sess-duty',
+    status: 'running',
+    session: { id: 'sess-duty' },
+    inbox: { nextTurn: [], nextStep: [] },
+    followup(msg: any) {
+      delivered.push(msg)
+    },
+  }
+  hooks.bindHostContext({
+    get(svc: string) {
+      if (svc === 'agents') return { get: (sid: string) => (sid === 'sess-duty' ? liveAgent : undefined) }
+      if (svc === 'sessions') return { flush: async () => true }
+      return undefined
+    },
+  })
+
+  // Enqueue SIGNAL + RESEARCH across multiple intervals while session is running -> must defer & merge into 1 pending row
+  hooks.enqueueWakeup({
+    env: 'paper',
+    accountKey: 'paper:default',
+    sessionId: 'sess-duty',
+    priority: 'SIGNAL',
+    summary: 'ETH 5m 结构触发',
+    detail: { step: 1 },
+  })
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(delivered.length, 0, 'SIGNAL must not interrupt mid-turn while agent.status is running')
+
+  hooks.enqueueWakeup({
+    env: 'paper',
+    accountKey: 'paper:default',
+    sessionId: 'sess-duty',
+    priority: 'SIGNAL',
+    summary: 'SOL 5m 放量突破',
+    detail: { step: 2 },
+  })
+  hooks.enqueueWakeup({
+    env: 'paper',
+    accountKey: 'paper:default',
+    sessionId: 'sess-duty',
+    priority: 'RESEARCH',
+    summary: '独立研究员课题完成',
+    detail: { step: 3 },
+  })
+  await hooks.processOutbox(Date.now() + 200)
+  assert.equal(delivered.length, 0, 'Merged SIGNAL/RESEARCH must stay queued while turn is still running')
+
+  const pendingSignals = hooks.listOutbox().filter((r) => r.priority === 'SIGNAL')
+  assert.equal(pendingSignals.length, 1, 'Multiple busy-period SIGNAL/RESEARCH events must coalesce into 1 row')
+  assert.equal(pendingSignals[0].status, 'pending')
+  assert.equal(pendingSignals[0].attempts, 0, 'Busy deferral must not increment failure attempts')
+
+  // 3) TRADE and CRITICAL penetrate immediately even while agent.status === 'running'
+  hooks.enqueueWakeup({
+    env: 'paper',
+    accountKey: 'paper:default',
+    sessionId: 'sess-duty',
+    priority: 'TRADE',
+    summary: 'ETH 限价单成交',
+    detail: { fill: true },
+  })
+  hooks.enqueueWakeup({
+    env: 'paper',
+    accountKey: 'paper:default',
+    sessionId: 'sess-duty',
+    priority: 'CRITICAL',
+    summary: '硬风控紧急提醒',
+    detail: { alert: true },
+  })
+  await new Promise((r) => setTimeout(r, 50))
+  await hooks.processOutbox(Date.now() + 500)
+  assert.equal(delivered.length, 2, 'CRITICAL and TRADE must deliver immediately even while session is busy')
+  assert.match(delivered[0].content[0].text, /优先级=CRITICAL/)
+  assert.match(delivered[1].content[0].text, /优先级=TRADE/)
+
+  // 4) Session finishes turn (status -> 'idle') -> next processOutbox delivers the single merged SIGNAL row
+  liveAgent.status = 'idle'
+  await hooks.processOutbox(Date.now() + 1000)
+  assert.equal(delivered.length, 3)
+  assert.match(delivered[2].content[0].text, /优先级=SIGNAL/)
+  assert.match(delivered[2].content[0].text, /3 项事件触发/)
+  assert.doesNotMatch(delivered[2].content[0].text, /完成决策（或记录 log_decision）/)
+})

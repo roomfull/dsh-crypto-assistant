@@ -160,7 +160,7 @@ export class PaperUmGateway implements UmExecutionPort {
   }
 
   reset(initialUsdt = DEFAULT_PAPER_CAPITAL) {
-    check(Number.isFinite(initialUsdt) && initialUsdt >= 100 && initialUsdt <= 1e8, '模拟本金须在 100 至 1亿 USDT 之间')
+    check(Number.isFinite(initialUsdt) && initialUsdt >= 10 && initialUsdt <= 1e8, '模拟本金须在 10 至 1亿 USDT 之间')
     this.resetEpoch++
     const k = this.accountKey()
     const now = Date.now()

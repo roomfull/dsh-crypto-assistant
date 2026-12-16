@@ -717,6 +717,24 @@ export class HookEngine {
     return r ? this.rowToHook(r) : null
   }
 
+  // Only the sidebar limits history. Older active and paused hooks must stay manageable.
+  panelHooks(env: 'paper' | 'live', accountKey: string) {
+    const current = this.store.db.prepare(
+      `SELECT * FROM quant_hooks WHERE env=? AND account_key=? AND status IN ('active','paused')
+       ORDER BY created_at DESC, id DESC`,
+    ).all(env, accountKey)
+    // Count on the existing index without buffering every historical prompt and spec.
+    const ended = "env=? AND account_key=? AND status IN ('triggered','expired')"
+    const history = this.store.db.prepare(
+      `SELECT * FROM quant_hooks WHERE ${ended} ORDER BY updated_at DESC, id DESC LIMIT 30`,
+    ).all(env, accountKey)
+    const count = this.store.db.prepare(`SELECT COUNT(*) AS total FROM quant_hooks WHERE ${ended}`).get(env, accountKey)
+    return {
+      hooks: [...current, ...history].map((r) => this.rowToHook(r)),
+      hookHistoryCount: Number(count?.total ?? 0),
+    }
+  }
+
   listHooks(filter: { env?: string; accountKey?: string; status?: string; symbol?: string; limit?: number } = {}): QuantHookRecord[] {
     const clauses: string[] = []
     const params: any[] = []
@@ -948,7 +966,7 @@ export class HookEngine {
       `摘要: ${summary}`,
       `触发事件明细(JSON):`,
       JSON.stringify(items, null, 2),
-      `请按 AGENTS.md 规范核查当前计划/行情，完成决策（或记录 log_decision）并按需设定下一轮 hook_manage 后休眠。`,
+      `请优先核实紧急与在途交易责任；若属重复通知或盘面无实质新变化可直接结束休眠，有明确判断或行动时再执行并按需调整 hook_manage。`,
     ].join('\n')
   }
 
@@ -1066,6 +1084,12 @@ export class HookEngine {
     return ''
   }
 
+  private isSessionBusy(sessionId: string): boolean {
+    if (!sessionId || !this.hostCtx) return false
+    const agent = this.hostCtx.get?.('agents')?.get?.(sessionId)
+    return Boolean(agent && typeof agent.status === 'string' && agent.status !== 'idle')
+  }
+
   enqueueWakeup(args: {
     env: 'paper' | 'live'
     accountKey: string
@@ -1089,14 +1113,25 @@ export class HookEngine {
     }
 
     const rank: Record<HookPriority, number> = { CRITICAL: 4, TRADE: 3, SIGNAL: 2, RESEARCH: 1 }
-    if (this.coalesceWindowMs > 0 && targetSessionId) {
-      const pending = this.store.db
-        .prepare(
-          `SELECT * FROM hook_outbox
-           WHERE status='pending' AND attempts=0 AND env=? AND account_key=? AND session_id=? AND next_retry_at > ?
-           ORDER BY created_at DESC LIMIT 1`,
-        )
-        .get(args.env, args.accountKey, targetSessionId, now) as any
+    const deferBusy =
+      (args.priority === 'SIGNAL' || args.priority === 'RESEARCH') && this.isSessionBusy(targetSessionId)
+    if ((this.coalesceWindowMs > 0 || deferBusy) && targetSessionId) {
+      const pending = deferBusy
+        ? (this.store.db
+            .prepare(
+              `SELECT * FROM hook_outbox
+               WHERE status='pending' AND attempts=0 AND env=? AND account_key=? AND session_id=?
+                 AND priority IN ('SIGNAL', 'RESEARCH')
+               ORDER BY created_at DESC LIMIT 1`,
+            )
+            .get(args.env, args.accountKey, targetSessionId) as any)
+        : (this.store.db
+            .prepare(
+              `SELECT * FROM hook_outbox
+               WHERE status='pending' AND attempts=0 AND env=? AND account_key=? AND session_id=? AND next_retry_at > ?
+               ORDER BY created_at DESC LIMIT 1`,
+            )
+            .get(args.env, args.accountKey, targetSessionId, now) as any)
       if (pending) {
         let summaries: string[] = []
         let items: Dict[] = []
@@ -1352,7 +1387,10 @@ export class HookEngine {
     if (this.deliveringOutbox || !this.hostCtx) return
     const due = this.store.db
       .prepare(
-        `SELECT * FROM hook_outbox WHERE status='pending' AND next_retry_at <= ? ORDER BY created_at ASC LIMIT 10`,
+        `SELECT * FROM hook_outbox
+         WHERE status='pending' AND next_retry_at <= ?
+         ORDER BY CASE priority WHEN 'CRITICAL' THEN 0 WHEN 'TRADE' THEN 1 WHEN 'SIGNAL' THEN 2 ELSE 3 END ASC, created_at ASC
+         LIMIT 20`,
       )
       .all(now) as any[]
     if (!due.length) return
@@ -1401,7 +1439,6 @@ export class HookEngine {
           messageId = randomUUID()
           this.store.db.prepare(`UPDATE hook_outbox SET message_id=? WHERE id=?`).run(messageId, id)
         }
-        this.store.db.prepare(`UPDATE hook_outbox SET status='delivering' WHERE id=?`).run(id)
 
         try {
           let agent = this.hostCtx.get?.('agents')?.get?.(sessionId)
@@ -1416,6 +1453,18 @@ export class HookEngine {
             }
             agent = resolved.agent
           }
+
+          // Graded busy-session deferral: keep low-priority SIGNAL/RESEARCH queued & coalescing while the session is mid-turn,
+          // while CRITICAL and TRADE penetrate immediately with zero delay.
+          if (
+            (rowPrio === 'SIGNAL' || rowPrio === 'RESEARCH') &&
+            typeof agent?.status === 'string' &&
+            agent.status !== 'idle'
+          ) {
+            continue
+          }
+
+          this.store.db.prepare(`UPDATE hook_outbox SET status='delivering' WHERE id=?`).run(id)
 
           // Non-blocking DSH TokenMeter telemetry soft hint (never drops or throttles wakeups!)
           const tok = this.readSessionTokenTelemetry(sessionId, agent.session)

@@ -252,6 +252,7 @@ function QuantAuthSettings({
   const [maxWake, setMaxWake] = useState(String(q.maxDailyWakeups ?? 0))
   const [aiTimeoutSec, setAiTimeoutSec] = useState(String(q.aiDecisionTimeoutSec ?? 60))
   const [wsPath, setWsPath] = useState(String(q.workspacePath ?? ''))
+  const [paperInitUsdt, setPaperInitUsdt] = useState('40')
 
   useEffect(() => {
     if (!status.quant) return
@@ -369,12 +370,29 @@ function QuantAuthSettings({
               {q.paused ? '已暂停开新仓 · 点击恢复' : '紧急暂停 AI 新开仓'}
             </button>
             {q.mode === 'paper' && (
-              <button
-                className="sub"
-                onClick={() => run(() => api('paperReset', { initialUsdt: 10000 }), '模拟账户已重置为 10,000 USDT')}
-              >
-                重置模拟盘
-              </button>
+              <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+                <input
+                  inputMode="decimal"
+                  aria-label="重置模拟本金 (USDT)"
+                  title="重置模拟本金 (10 ~ 1亿 USDT)"
+                  style={{ width: 76 }}
+                  value={paperInitUsdt}
+                  onChange={(e) => setPaperInitUsdt(e.target.value)}
+                  placeholder="本金 USDT"
+                />
+                <button
+                  className="sub"
+                  onClick={() => {
+                    const amt = Number(paperInitUsdt)
+                    run(
+                      () => api('paperReset', { initialUsdt: amt }),
+                      `模拟账户已重置为 ${Number.isFinite(amt) ? fmt(amt, 2) : paperInitUsdt} USDT`,
+                    )
+                  }}
+                >
+                  重置模拟盘
+                </button>
+              </div>
             )}
           </div>
           {q.mode === 'paper' && paper && (

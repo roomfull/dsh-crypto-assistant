@@ -146,13 +146,17 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 
 ## 源码构建与自动化验证
 
+3.2.3 将「提醒 → AI 唤醒与计划」中的 Hook 按监控中、已暂停和历史记录分组。历史显示总数和最近 30 条，保留其余记录。展开卡片可核对提示词、原始条件、最近求值和所属会话。下方示例适用于本地构建包。
+
 ```sh
 npm ci
 npm run check        # 依次执行 TypeScript 类型检查、离线单测、前后台构建与隔离环境冒烟测试
-npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.2.tgz
+npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.3.tgz
 # 退出 DeepSeek Harness 后安装本地构建
-dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.2.2.tgz" --offline --ignore-scripts
+dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.2.3.tgz" --offline --ignore-scripts
 ```
+
+如已安装 Playwright，可用 `node scripts/check-hook-panel.cjs` 离线检查提醒页。可选环境变量 `CHROME_BIN` 指定浏览器路径，`HOOK_PREVIEW_DIR` 指定已有截图目录。
 
 详细测试覆盖矩阵与 56 项行为核对清单见 [VERIFICATION.md](./VERIFICATION.md)。
 
