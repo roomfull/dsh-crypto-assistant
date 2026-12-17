@@ -12,6 +12,7 @@ import { LiveUmGateway } from '../src/host/autoGateway'
 import { WorkspaceMirror } from '../src/host/workspaceMirror'
 import { TradePlanManager } from '../src/host/tradePlan'
 import { HookEngine } from '../src/host/hooks'
+import { Assistant } from '../src/host/assistant'
 
 const allCatalogTools: Tool[] = JSON.parse(readFileSync(new URL('./catalog-2.1.json', import.meta.url), 'utf8'))
 
@@ -234,4 +235,150 @@ test('[Live-1003-2 & 3] 实盘空仓 60s 巡检降重 99%、并发快照合并�
   await hooks.tick(t0 + 10_000)
   const afterTotalMcp = Object.values(callCounts).reduce((a, b) => a + b, 0)
   assert.equal(afterTotalMcp - beforeTotalMcp, 0, 'Live Hook creation & tick evaluation MUST consume 0 MCP calls!')
+})
+
+test('[Live-1003-4] 现货与合约限流桶物理隔离（spot -1003 不连坐冻结 futures_usds）、现货快照零 MCP 公开权重与 20s 余额缓存降级', async (t) => {
+  const client = new BinanceMcp({
+    get: async () => undefined,
+    save: async () => {},
+    erase: async () => {},
+  })
+  t.after(() => client.stop())
+
+  const catalog = new NativeToolCatalog([
+    ...allCatalogTools,
+    {
+      name: 'futures_usds.startUserDataStream',
+      description: 'internal stream',
+      inputSchema: { type: 'object', properties: {} },
+    },
+  ])
+  const mcpCalls: Record<string, number> = {}
+  let failSpot1003 = true
+
+  ;(client as any).catalog = catalog
+  ;(client as any).account = 'acct-spot-um'
+  ;(client as any).grant = {
+    access_token: 'tok-spot-1',
+    refresh_token: 'ref-spot-1',
+    client_id: 'cid',
+    until: Date.now() + 3600_000,
+    account: 'acct-spot-um',
+  }
+  ;(client as any).conn = {
+    async callTool(req: any) {
+      mcpCalls[req.name] = (mcpCalls[req.name] ?? 0) + 1
+      if (req.name === 'spot.getAccount') {
+        if (failSpot1003) {
+          const err: any = new Error(
+            'MCP error -32603: {"code":-1003,"msg":"Too much request weight used; current limit is 6000 request weight per 1 MINUTE. Please use WebSocket Streams for live updates to avoid polling the API."}',
+          )
+          err.code = -32603
+          throw err
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                balances: [
+                  { asset: 'USDC', free: '128.50', locked: '0' },
+                  { asset: 'SOL', free: '1.25', locked: '0' },
+                ],
+              }),
+            },
+          ],
+        }
+      }
+      if (req.name === 'futures_usds.startUserDataStream') {
+        return { content: [{ type: 'text', text: JSON.stringify({ listenKey: 'lk_valid_1234567890abcdef' }) }] }
+      }
+      if (req.name === 'futures_usds.futuresAccountBalanceV3') {
+        return { content: [{ type: 'text', text: JSON.stringify([{ asset: 'USDC', balance: '38.99', availableBalance: '38.99' }]) }] }
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({}) }] }
+    },
+    async close() {},
+  }
+
+  // 1) Spot -1003 arms ONLY the 'spot' bucket; 'futures_usds' reads & userStream remain 100% unblocked!
+  await assert.rejects(() => client.read('spot.getAccount', { omitZeroBalances: true }), /-1003|请求受限/)
+  assert.equal(client.isRateLimited(Date.now(), 'spot'), true)
+  assert.equal(client.isRateLimited(Date.now(), 'futures_usds'), false)
+  assert.equal(client.isRateLimited(Date.now(), 'futures_coin'), false)
+
+  const umBal = await client.read('futures_usds.futuresAccountBalanceV3', {})
+  assert.equal(umBal[0]?.asset, 'USDC')
+  const lk = await client.userStream(false)
+  assert.equal(lk, 'lk_valid_1234567890abcdef')
+  await assert.rejects(() => client.read('spot.getAccount', { omitZeroBalances: true }), /现货 MCP 限流保护冷却中/)
+  assert.equal(mcpCalls['spot.getAccount'], 1, 'Spot read during spot cooldown must short-circuit with 0 network packets')
+
+  // 2) Clear spot cooldown -> Assistant.panel('snapshot', { venue: 'spot' }) uses public Feeds for exchangeInfo & bookTicker (0 MCP calls)
+  //    and caches spot.getAccount across symbol switches!
+  failSpot1003 = false
+  ;(client as any).rateLimitedUntil = 0
+
+  const tmpHome = mkdtempSync(join(tmpdir(), 'dsh-spot-snap-home-'))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = tmpHome
+  const app = new Assistant()
+  const origFeed = app.feed
+  t.after(async () => {
+    origFeed.stop()
+    await app.close()
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(tmpHome, { recursive: true, force: true })
+  })
+  app.api = client
+  app.feed = new Feeds(app.store, async (url: string) => {
+    if (url.includes('/exchangeInfo')) {
+      return {
+        symbols: ['SOLUSDC', 'BTCUSDC'].map((s) => ({
+          symbol: s,
+          status: 'TRADING',
+          baseAsset: s.slice(0, 3),
+          quoteAsset: 'USDC',
+          quoteAssetPrecision: 8,
+          filters: [
+            { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
+            { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+            { filterType: 'NOTIONAL', minNotional: '5' },
+          ],
+        })),
+      }
+    }
+    if (url.includes('/ticker/bookTicker')) {
+      return { symbol: url.includes('SOLUSDC') ? 'SOLUSDC' : 'BTCUSDC', bidPrice: '55.11', askPrice: '55.12' }
+    }
+    if (url.includes('/ticker/24hr')) {
+      throw new Error('simulated transient public ticker24hr timeout')
+    }
+    return []
+  })
+  t.after(() => app.feed.stop())
+
+  const beforeSpotAcct = mcpCalls['spot.getAccount'] ?? 0
+  const solSnap = await app.panel('snapshot', { venue: 'spot', symbol: 'SOLUSDC' })
+  const btcSnap = await app.panel('snapshot', { venue: 'spot', symbol: 'BTCUSDC' })
+  assert.equal(solSnap.quote, 'USDC')
+  assert.equal(solSnap.freeQuote, '128.50')
+  assert.equal(solSnap.freeBase, '1.25')
+  assert.equal(btcSnap.freeQuote, '128.50')
+  assert.equal(mcpCalls['spot.exchangeInfo'] ?? 0, 0, 'Spot snapshot must NOT waste 20 MCP weight on public spot.exchangeInfo!')
+  assert.equal(mcpCalls['spot.tickerBookTicker'] ?? 0, 0, 'Spot snapshot must NOT waste MCP weight on public spot.tickerBookTicker!')
+  assert.equal((mcpCalls['spot.getAccount'] ?? 0) - beforeSpotAcct, 1, 'Switching SOLUSDC -> BTCUSDC within 20s must reuse cached spot.getAccount!')
+
+  // 3) Public pairs() ticker24hr failure must NOT dump 80-weight spot.ticker24hr onto MCP!
+  const spotPairs = await app.feed.pairs('spot', client)
+  assert.equal(spotPairs.length, 2)
+  assert.equal(mcpCalls['spot.ticker24hr'] ?? 0, 0, 'Public ticker24hr failure must NEVER fall back to 80-weight MCP spot.ticker24hr!')
+
+  // 4) If spot.getAccount hits -1003 after 20s cache TTL expires, snapshot gracefully degrades to cached balances + staleAccountNotice!
+  ;(app as any).spotAccountCache.ts = Date.now() - 25_000
+  failSpot1003 = true
+  const degradedSnap = await app.panel('snapshot', { venue: 'spot', symbol: 'SOLUSDC' })
+  assert.equal(degradedSnap.freeQuote, '128.50')
+  assert.match(String(degradedSnap.staleAccountNotice || ''), /限流冷却中.*缓存余额/)
 })

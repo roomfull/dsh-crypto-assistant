@@ -1,3 +1,4 @@
+import { detectLimit, requestLimits, responseFailure, type RequestLimits } from '../shared/requestLimits'
 import { venueFor } from '../shared/orders'
 import { displayRules, readRules, type Gateway } from '../host/rules'
 import WebSocket from 'ws'
@@ -7,6 +8,7 @@ import type { Store } from '../host/store'
 
 export const spotBase = 'https://data-api.binance.vision',
   umBase = 'https://fapi.binance.com'
+const spotFallbackBases = ['https://api1.binance.com', 'https://api3.binance.com']
 const roots = { spot: spotBase + '/api/v3', um: umBase + '/fapi/v1' }
 const minute = 60000
 
@@ -18,16 +20,37 @@ export function responseError(code: number) {
       : '行情接口 HTTP ' + code
 }
 
-export async function http(url: string) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(9500) })
-  if (!res.ok)
-    throw Object.assign(Error(responseError(res.status)), {
-      status: res.status,
-      delay: +(res.headers.get('retry-after') || 60),
-    })
+async function fetchJsonOnce(url: string, timeoutMs = 9500) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
+  if (!res.ok) {
+    const err = await responseFailure(res)
+    err.message = responseError(res.status)
+    throw err
+  }
   const result = (await res.json()) as any
-  if (result?.code < 0) throw Error('币安未返回该交易对数据 ' + result.code)
+  if (result?.code < 0)
+    throw Object.assign(Error('币安未返回该交易对数据 ' + result.code), {
+      code: result.code,
+      msg: result.msg,
+    })
   return result
+}
+
+export async function http(url: string, limits?: RequestLimits) {
+  const targets = [url]
+  if (url.startsWith(spotBase + '/api/v3/'))
+    targets.push(...spotFallbackBases.map((base) => base + url.slice(spotBase.length)))
+  let first: unknown
+  for (const target of targets) {
+    limits?.before(target)
+    try {
+      return await fetchJsonOnce(target, target === url ? 8000 : 6000)
+    } catch (e: any) {
+      if (detectLimit(e) || e.status < 500 || e.code < 0) throw e
+      first ??= e
+    }
+  }
+  throw first
 }
 
 class Socket {
@@ -144,6 +167,22 @@ export function updateQuote(events: Map<string, any>, pair: string, e: Dict) {
 type Cache = { at: number; until: number; promise: Promise<any> }
 type Detail = { socket: Socket; at: number; events: Map<string, any> }
 
+export function selectMinuteStreamPairs(m: Market, symbols: Dict[], watch: string[]): string[] {
+  const fav = new Set(
+    watch
+      .filter((k) => k.startsWith(m + ':'))
+      .map((k) => k.slice(m.length + 1)),
+  )
+  return symbols
+    .filter((r) =>
+      m === 'um'
+        ? ['USDT', 'USDC'].includes(r.quoteAsset) || fav.has(r.symbol)
+        : r.quoteAsset === 'USDT' || fav.has(r.symbol),
+    )
+    .map((r) => r.symbol)
+    .sort()
+}
+
 export class Feeds {
   private cache = new Map<string, Cache>()
   private bgBlocked = new Map<string, { until: number; reason: string }>()
@@ -170,27 +209,40 @@ export class Feeds {
   readonly errors = { spot: '', um: '' }
   constructor(
     private store: Store,
-    private getData = http,
+    private getData: (url: string) => Promise<any> = http,
   ) {}
   async get(url: string, ttl = 3000, background = false) {
+    const limits = requestLimits(this.store)
     const host = new URL(url).host,
       now = Date.now(),
       entry = this.cache.get(url)
-    if (entry && entry.until > now) return entry.promise
+    if (entry && entry.until > now) {
+      limits.count(entry.until === Infinity ? 'merged' : 'hit')
+      return entry.promise
+    }
     if (background) {
       const block = this.bgBlocked.get(host)
       if (block && block.until > now) throw Error(block.reason)
     }
-    const promise = this.getData(url).catch((e: any) => {
-      this.cache.delete(url)
-      if ([451, 429, 418].includes(e.status))
-        this.bgBlocked.set(host, {
-          until: Date.now() + (e.status === 451 ? 120000 : (e.delay || 30) * 1000),
-          reason: msg(e),
-        })
-      throw e
-    })
-    this.cache.set(url, { at: now, until: now + ttl, promise })
+    const read = async () => {
+      if (this.getData === http) return http(url, limits)
+      limits.before(url)
+      return this.getData(url)
+    }
+    const promise = read()
+      .then((result) => {
+        if (this.cache.get(url) === item) item.until = Date.now() + ttl
+        return result
+      })
+      .catch((e: any) => {
+        if (this.cache.get(url) === item) this.cache.delete(url)
+        const limit = detectLimit(e)
+        if (limit) limits.limited(url, limit)
+        if (e.status === 451) this.bgBlocked.set(host, { until: Date.now() + 120000, reason: msg(e) })
+        throw e
+      })
+    const item = { at: now, until: Infinity, promise }
+    this.cache.set(url, item)
     if (this.cache.size > 600) for (const [k, val] of this.cache) if (val.until < now) this.cache.delete(k)
     return promise
   }
@@ -277,7 +329,7 @@ export class Feeds {
       new Socket(this.base(m), ['!miniTicker@arr'], (batch) => {
         if (!Array.isArray(batch)) return
         for (const r of batch) {
-          if (!r.s || !(this.eligible[m]?.has(r.s) ?? (m === 'spot' || /^[^_]+USDT$/.test(r.s)))) continue
+          if (!r.s || !(this.eligible[m]?.has(r.s) ?? (m === 'spot' || /^[^_]+USD[TC]$/.test(r.s)))) continue
           this.addTicker(m, r)
           this.latestTicker[m] = Math.max(this.latestTicker[m], +r.E || 0)
         }
@@ -319,10 +371,7 @@ export class Feeds {
       this.quotes[m] = new Map(symbols.map((r) => [r.symbol, r.quoteAsset]))
       for (const r of rows) if (eligible.has(r.symbol)) this.addTicker(m, r)
       for (const key of this.tick[m].keys()) if (!eligible.has(key)) this.tick[m].delete(key)
-      const pairs = symbols
-        .filter((r) => r.quoteAsset === 'USDT')
-        .map((r) => r.symbol)
-        .sort()
+      const pairs = selectMinuteStreamPairs(m, symbols, this.store.get<string[]>('watch', []))
       this.updated[m] = Date.now()
       this.errors[m] = ''
       if (!this.started[m] || this.universe[m] === pairs.join()) return
@@ -404,7 +453,11 @@ export class Feeds {
       if (!this.queue.length) {
         this.cycleStart = Date.now()
         this.queue = [...this.tick.um.values()]
-          .filter((r) => r.symbol.endsWith('USDT'))
+          .filter((r) =>
+            this.quotes.um.has(r.symbol)
+              ? ['USDT', 'USDC'].includes(this.quotes.um.get(r.symbol)!)
+              : /USD[TC]$/.test(r.symbol),
+          )
           .sort(
             (a, b) =>
               Number(fav.includes('um:' + b.symbol)) - Number(fav.includes('um:' + a.symbol)) ||
@@ -466,9 +519,12 @@ export class Feeds {
       'um:BTCUSDT',
       'um:ETHUSDT',
     ])
-    const all = v.quote === 'all' || v.favorites || !!String(v.q || '').trim()
+    const targetQuote = ['USDT', 'USDC', 'all'].includes(String(v.quote || '')) ? String(v.quote) : 'USDT'
+    const all = targetQuote === 'all' || v.favorites || !!String(v.q || '').trim()
     const rows = [...this.tick[m].keys()]
-      .filter((s) => all || (this.quotes[m].has(s) ? this.quotes[m].get(s) === 'USDT' : s.endsWith('USDT')))
+      .filter((s) =>
+        all || (this.quotes[m].has(s) ? this.quotes[m].get(s) === targetQuote : s.endsWith(targetQuote)),
+      )
       .map((s) => this.item(m, s))
       .filter((r): r is Dict => !!r)
       .map((r) => ({
@@ -572,8 +628,7 @@ export class Feeds {
 
     const d = !end && v.stream ? this.detail(m, s, i, mark) : undefined
     const k = (d && Date.now() - (d.events.get('kTime') || 0) < 8000 ? d.events.get('k') : undefined) as
-      | Bar
-      | undefined
+      Bar | undefined
     if (k && k.time >= bars.at(-1)!.time) {
       if (k.time === bars.at(-1)!.time) {
         bars[bars.length - 1] = { ...k }
@@ -604,17 +659,33 @@ export class Feeds {
     }
     return { bars, live: !!k, mark: d?.events.get('mark')?.p }
   }
+  peekTapeBook(m: string, pair: string): { askPrice?: string; bidPrice?: string } | undefined {
+    const book = this.details.get(`${m}:${pair}:depth`)?.events.get('book')
+    if (!book || !(Math.abs(Date.now() - Number(book.T || 0)) < 10_000)) return undefined
+    const askPrice = book.asks?.[0]?.[0]
+    const bidPrice = book.bids?.[0]?.[0]
+    return askPrice || bidPrice ? { askPrice, bidPrice } : undefined
+  }
   private async publicData(m: string, path: string, args: Dict, ttl: number, api: Gateway, method: string) {
     const root = m === 'cm' ? 'https://dapi.binance.com/dapi/v1' : roots[market(m)]
     const url = root + '/' + path + (Object.keys(args).length ? '?' + new URLSearchParams(args) : '')
     try {
       return await this.get(url, ttl)
     } catch (e) {
-      if (!api.account) throw e
+      // Never dump high-frequency depth or 80-weight full-market ticker24hr polls onto the authenticated MCP gateway!
+      const venue = venueFor(m)
+      if (
+        (e as any)?.localLimit ||
+        detectLimit(e) ||
+        !api.account ||
+        path !== 'exchangeInfo' ||
+        (api as any).isRateLimited?.(Date.now(), venue)
+      )
+        throw e
       const key = 'fallback:' + url
       const prev = this.fallback.get(key)
       if (prev && Date.now() - prev.ts < ttl) return prev.data
-      const data = api.read(venueFor(m) + '.' + method, args).catch((err) => {
+      const data = api.read(venue + '.' + method, args).catch((err) => {
         if (this.fallback.get(key)?.data === data) this.fallback.delete(key)
         throw err
       })

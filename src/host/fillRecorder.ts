@@ -8,29 +8,52 @@ import { day } from '../research/history'
 import { requireOK } from '../research/rules'
 import { msg, type Dict } from '../shared/model'
 import { sanitizeMessage } from './catalog'
-import type { UmOrderEvent } from './autoGateway'
+import { resolveOrderCommissionUsdt, type UmOrderEvent } from './autoGateway'
 
 export type UmAccountUpdateEvent = {
   accountKey: string
   reason: string
   symbols: string[]
   eventTime: number
+  multiAssetsMargin?: boolean
 }
 
 export function parseUmStreamAccountUpdate(e: Dict, accountKey: string): UmAccountUpdateEvent | null {
-  if (!e || typeof e !== 'object' || e.e !== 'ACCOUNT_UPDATE') return null
-  const a = e.a && typeof e.a === 'object' ? e.a : {}
-  const rawPositions = Array.isArray(a.P) ? a.P : []
-  const symbols = [...new Set<string>(rawPositions.map((p: any) => String(p?.s || '')).filter(Boolean))]
-  return {
-    accountKey,
-    reason: String(a.m || 'UPDATE'),
-    symbols,
-    eventTime: Number(e.T ?? e.E ?? Date.now()),
+  if (!e || typeof e !== 'object') return null
+  if (e.e === 'ACCOUNT_UPDATE') {
+    const a = e.a && typeof e.a === 'object' ? e.a : {}
+    const rawPositions = Array.isArray(a.P) ? a.P : []
+    const symbols = [...new Set<string>(rawPositions.map((p: any) => String(p?.s || '')).filter(Boolean))]
+    return {
+      accountKey,
+      reason: String(a.m || 'UPDATE'),
+      symbols,
+      eventTime: Number(e.T ?? e.E ?? Date.now()),
+    }
   }
+  if (e.e === 'ACCOUNT_CONFIG_UPDATE') {
+    const ai = e.ai && typeof e.ai === 'object' ? e.ai : null
+    const ac = e.ac && typeof e.ac === 'object' ? e.ac : null
+    const hasMulti = ai != null && [true, false, 'true', 'false'].includes(ai.j)
+    const multiAssetsMargin = hasMulti ? String(ai.j) === 'true' : undefined
+    const symbols = ac?.s ? [String(ac.s)] : []
+    if (!hasMulti && !symbols.length) return null
+    return {
+      accountKey,
+      reason: hasMulti ? 'MULTI_ASSETS_MODE_CHANGE' : 'ACCOUNT_CONFIG_UPDATE',
+      symbols,
+      eventTime: Number(e.T ?? e.E ?? Date.now()),
+      ...(multiAssetsMargin !== undefined ? { multiAssetsMargin } : {}),
+    }
+  }
+  return null
 }
 
-export function parseUmStreamOrderEvent(e: Dict, accountKey: string): UmOrderEvent | null {
+export function parseUmStreamOrderEvent(
+  e: Dict,
+  accountKey: string,
+  resolveUsdPrice?: (asset: string) => number,
+): UmOrderEvent | null {
   if (!e || typeof e !== 'object') return null
   if (e.e === 'ORDER_TRADE_UPDATE' && e.o && typeof e.o === 'object') {
     const o = e.o
@@ -56,7 +79,7 @@ export function parseUmStreamOrderEvent(e: Dict, accountKey: string): UmOrderEve
       stopPrice: String(o.sp ?? '0'),
       reduceOnly: Boolean(o.R),
       realizedPnl: String(o.rp ?? '0'),
-      feeUsdt: o.N === 'USDT' ? String(o.n ?? '0') : '0',
+      feeUsdt: resolveOrderCommissionUsdt(o.n, o.N, resolveUsdPrice),
       eventTime: Number(e.T ?? e.E ?? Date.now()),
       ...(o.t != null && Number(o.t) > 0 ? { tradeId: String(o.t) } : {}),
       ...(o.x != null ? { executionType: String(o.x) } : {}),
@@ -137,6 +160,7 @@ export class FillRecorder {
     private research: Research,
     private store: Store,
     private paused: () => boolean,
+    private resolveUsdPrice?: (asset: string) => number,
   ) {}
   private valid(n: number) {
     return (
@@ -160,7 +184,7 @@ export class FillRecorder {
         this.ws?.terminate()
         return
       }
-      if ((this.api as any).isRateLimited?.()) return
+      if ((this.api as any).isRateLimited?.(Date.now(), 'futures_usds')) return
       if (!this.ws && Date.now() - this.lastAttempt > 300000) void this.connect(n)
       void this.sync()
     }
@@ -200,7 +224,7 @@ export class FillRecorder {
               this.onAccountUpdate?.(acctUpdate)
             } catch {}
           }
-          const streamOrder = parseUmStreamOrderEvent(e, accountKey)
+          const streamOrder = parseUmStreamOrderEvent(e, accountKey, this.resolveUsdPrice)
           if (streamOrder) {
             try {
               this.onOrderEvent?.(streamOrder)
@@ -257,7 +281,7 @@ export class FillRecorder {
     const n = this.epoch
     if (!this.valid(n)) return
     const manual = !!range || !!days
-    if (!manual && (this.api as any).isRateLimited?.()) return
+    if (!manual && (this.api as any).isRateLimited?.(Date.now(), 'futures_usds')) return
     if (this.syncing) {
       if (!manual) return
       return new Promise<void>((resolve, reject) => {

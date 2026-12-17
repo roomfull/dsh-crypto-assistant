@@ -71,8 +71,8 @@ export class Store {
   sameOwner(a: string, b: string) {
     return !!a && !!b && (a === b || this.owner(a) === this.owner(b))
   }
-  failure(record: Dict) {
-    const file = join(dataDir(), 'mcp-errors.jsonl')
+  failure(record: Dict, log: 'mcp-errors.jsonl' | 'request-stats.jsonl' = 'mcp-errors.jsonl') {
+    const file = join(dataDir(), log)
     try {
       const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0
       if (size >= maxErrorLogBytes) renameSync(file, file + '.1')

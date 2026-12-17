@@ -1,7 +1,8 @@
+import { requestLimits } from '../shared/requestLimits'
 import pkg from '../../package.json' with { type: 'json' }
 import { defaults, tradeSymbol, watchDefaults, market, symbol, msg, type Dict } from '../shared/model'
-import { contractLimits, accountRows, snapshot, check } from './rules'
-import { Feeds } from '../market/feeds'
+import { contractLimits, accountRows, readRules, rows, snapshot, check, type Gateway } from './rules'
+import { Feeds, spotBase, umBase } from '../market/feeds'
 import { analysis } from '../market/analysis'
 import { Store, csv } from './store'
 import { Alerts } from './alerts'
@@ -17,7 +18,12 @@ import { Research, researchTools } from './research'
 import { FillRecorder } from './fillRecorder'
 import { normalizeFill, type Fill } from '../research/ledger'
 import { RiskGuard } from './riskGuard'
-import { LiveUmGateway, type UmExecutionPort } from './autoGateway'
+import {
+  inferUmMarginAsset,
+  LiveUmGateway,
+  USD_STABLE_MARGIN_ASSETS,
+  type UmExecutionPort,
+} from './autoGateway'
 import { PaperUmGateway } from './paperUm'
 import { WorkspaceMirror } from './workspaceMirror'
 import { TradePlanManager } from './tradePlan'
@@ -57,14 +63,14 @@ export function tradePlanSchema() {
         ],
       },
       planId: { type: 'string' },
-      symbol: { type: 'string', description: '完整 U 本位交易对，如 BTCUSDT' },
+      symbol: { type: 'string', description: '完整 U 本位交易对，如 BTCUSDT 或 BTCUSDC' },
       side: { type: 'string', enum: ['LONG', 'SHORT'] },
       entryType: { type: 'string', enum: ['LIMIT', 'MARKET'] },
       entryPrice: { type: 'number' },
       quantity: { type: ['number', 'string'] },
-      quoteUsdt: { type: 'number', description: '按名义金额 USDT 换算数量' },
-      marginUsdt: { type: 'number', description: '按初始保证金 USDT 换算数量' },
-      riskUsdt: { type: 'number', description: '按单笔固定止损金额 USDT 换算数量' },
+      quoteUsdt: { type: 'number', description: '按名义金额（USD 等值：USDT 或 USDC）换算数量' },
+      marginUsdt: { type: 'number', description: '按初始保证金（USD 等值：USDT 或 USDC）换算数量' },
+      riskUsdt: { type: 'number', description: '按单笔固定止损金额（USD 等值：USDT 或 USDC）换算数量' },
       closePct: { type: 'number', description: 'close 时可选分批减仓比例 (0, 100]，省略则全平当前剩余持仓' },
       leverage: { type: 'integer' },
       stopLossPrice: { type: 'number', description: 'open 时强制必填的止损触发价（标记价）' },
@@ -140,6 +146,8 @@ export function hookManageSchema() {
 
 export class Assistant {
   store = new Store()
+  private limits = requestLimits(this.store)
+  private statsTimer = setInterval(() => this.limits.flush(), 60_000).unref()
   pages = new ResultPages(this.store)
   feed = new Feeds(this.store)
   vault = new LocalVault(this.store)
@@ -147,11 +155,28 @@ export class Assistant {
   news = new NewsFeed(this.vault)
   alerts = new Alerts(this.store, this.feed, notify)
   trades = new Trades(this.api, this.store)
-  smart = new SmartCloseEngine(this.api, this.store)
+  smart = new SmartCloseEngine(this.api, this.store, () => this.liveUm.smartHedgeMode())
   research = new Research(this.store, () =>
     this.api.ready ? this.store.ledgerAccount(this.api.account) : '',
   )
-  recorder = new FillRecorder(this.api, this.research, this.store, () => this.stopped)
+  recorder = new FillRecorder(
+    this.api,
+    this.research,
+    this.store,
+    () => this.stopped,
+    (asset) => {
+      const a = String(asset || '').trim().toUpperCase()
+      for (const pair of [`${a}USDT`, `${a}USDC`]) {
+        const mk = Number(this.feed.currentMark(pair)?.markPrice ?? 0)
+        if (Number.isFinite(mk) && mk > 0) return mk
+        const umPx = Number(this.feed.item('um', pair)?.price ?? 0)
+        if (Number.isFinite(umPx) && umPx > 0) return umPx
+        const spPx = Number(this.feed.item('spot', pair)?.price ?? 0)
+        if (Number.isFinite(spPx) && spPx > 0) return spPx
+      }
+      return 0
+    },
+  )
   risk = new RiskGuard(this.store)
   mirror = new WorkspaceMirror(this.store, () => this.risk.config.workspacePath)
   paperUm = new PaperUmGateway(this.store, this.feed)
@@ -172,15 +197,25 @@ export class Assistant {
   )
   private lastFallbackReconcile = 0
   private lastRoutineReconcile = 0
+  private hadStream = false
+  private spotAccountCache: {
+    account: string
+    ts: number
+    balances: Dict[]
+    inFlight?: Promise<Dict>
+  } | null = null
   private interval = setInterval(() => {
     try {
       this.alerts.tick()
     } catch {}
     void this.paperUm.tick().catch(() => {})
-    void this.plans.tick().catch(() => {})
+    const connected = Boolean(this.recorder.state.stream)
+    const reconnected = connected && !this.hadStream && this.risk.config.mode === 'live'
+    this.hadStream = connected
+    this.plans.setStreamConnected(connected)
     void this.hooks.tick().catch(() => {})
     const now = Date.now()
-    const liveRateLimited = this.risk.config.mode === 'live' && this.api.isRateLimited(now)
+    const liveRateLimited = this.risk.config.mode === 'live' && this.api.isRateLimited(now, 'futures_usds')
     if (this.risk.config.mode === 'live' && this.api.ready && !this.recorder.state.stream && !liveRateLimited) {
       // P1-9: 15s fallback polling when private stream is disconnected (both plans AND standalone order hooks)
       if (now - this.lastFallbackReconcile >= 15_000) {
@@ -193,12 +228,14 @@ export class Assistant {
       this.risk.config.mode !== 'manual' &&
       !liveRateLimited &&
       (this.risk.config.mode === 'paper' || this.api.ready) &&
-      now - this.lastRoutineReconcile >= (this.risk.config.mode === 'live' ? 120_000 : 30_000)
+      (reconnected ||
+        now - this.lastRoutineReconcile >= (this.risk.config.mode === 'live' ? 120_000 : 30_000))
     ) {
       // P0-9: Continuous health-check reconciliation even while private stream is connected
       this.lastRoutineReconcile = now
       void this.plans.reconcileActiveEnv().catch(() => {})
     }
+    void this.plans.tick().catch(() => {})
   }, 2500)
   private stopped = false
 
@@ -220,19 +257,35 @@ export class Assistant {
       this.hooks.expirePaperOrderHooksOnReset()
     }
     this.recorder.onOrderEvent = (ev) => {
-      this.liveUm.invalidateIncomeCache()
-      this.plans.notifyLiveStreamActivity()
+      this.displayReads?.clear()
+      const fill = ev.executionType === 'TRADE' || ev.status === 'FILLED' || ev.status === 'PARTIALLY_FILLED'
+      const symbols = ev.symbol ? [ev.symbol] : []
+      if (fill) this.liveUm.invalidateIncomeCache(symbols)
+      else this.liveUm.invalidateAccount(symbols)
+      this.plans.notifyLiveStreamActivity({
+        accountKey: ev.accountKey,
+        symbols,
+        reason: fill ? 'TRADE' : ev.status,
+        orderEvent: true,
+      })
       void this.plans.handleOrderEvent(ev).catch(() => {})
       try {
         this.hooks.handleOrderEvent(ev)
       } catch {}
     }
-    this.recorder.onAccountUpdate = () => {
-      this.liveUm.invalidateIncomeCache()
-      this.plans.notifyLiveStreamActivity()
-      if (this.risk.config.mode === 'live' && !this.api.isRateLimited()) {
-        void this.plans.reconcileActiveEnv().catch(() => {})
+    this.recorder.onAccountUpdate = (ev) => {
+      this.displayReads?.clear()
+      if (ev?.reason === 'MULTI_ASSETS_MODE_CHANGE' || ev?.reason === 'ACCOUNT_CONFIG_UPDATE') {
+        const uid = this.api.account ? this.store.uid(this.api.account) : ''
+        this.liveUm.invalidateCaches()
+        if (uid && typeof ev.multiAssetsMargin === 'boolean') {
+          this.liveUm.setCachedMultiAssetsMode(uid, ev.multiAssetsMargin)
+        }
+      } else {
+        // ACCOUNT_UPDATE carries positions/balances. Order changes arrive via the order stream.
+        this.liveUm.invalidateIncomeCache(ev.symbols, !ev.symbols.length)
       }
+      this.plans.notifyLiveStreamActivity(ev)
     }
     this.plans.onWakeNotice = (notice) => this.hooks.enqueuePlanNotice(notice)
     this.plans.onAlert = (text) => notify(text)
@@ -249,19 +302,23 @@ export class Assistant {
         void this.plans.reconcileActiveEnv().catch(() => {})
       }
     }
+    this.api.useLimits(this.limits)
     this.api.onFailure = (record) => this.store.failure(record)
     let lastAccount = ''
     this.api.onReady = () => {
       if (lastAccount !== this.api.account) {
+        this.displayReads?.clear()
+        this.spotAccountCache = null
+        this.liveUm.invalidateCaches()
         this.research.switchAccount()
       }
       const grant = this.api.account
       if (!this.store.uid(grant)) {
         void (async () => {
           for (const [tool, args] of [
-            ['spot.getAccount', { omitZeroBalances: true }],
-            ['wallet.accountInfo', {}],
             ['futures_usds.accountInformationV3', {}],
+            ['wallet.accountInfo', {}],
+            ['spot.getAccount', { omitZeroBalances: true }],
           ] as const) {
             if (this.stopped || this.api.account !== grant || this.store.uid(grant)) break
             if (!this.api.catalog.entries.has(tool)) continue
@@ -284,7 +341,83 @@ export class Assistant {
     this.trades.locked = (d) => this.smart.locked(d)
   }
 
-  async account(v: Dict) {
+  private async spotBalances(): Promise<Dict> {
+    const account = this.api.account
+    const cached = this.spotAccountCache?.account === account ? this.spotAccountCache : null
+    if (cached && cached.ts > 0 && Date.now() - cached.ts < 20_000) {
+      requestLimits(this.store).count('hit')
+      return { balances: cached.balances }
+    }
+    if (cached?.inFlight) {
+      requestLimits(this.store).count('merged')
+      return cached.inFlight
+    }
+    const entry = {
+      account,
+      ts: cached?.ts ?? 0,
+      balances: cached?.balances ?? [],
+      inFlight: undefined as Promise<Dict> | undefined,
+    }
+    this.spotAccountCache = entry
+    entry.inFlight = (async () => {
+      try {
+        const data = await this.api.read('spot.getAccount', { omitZeroBalances: true })
+        check(this.spotAccountCache === entry && this.api.account === account, '账户状态已更新')
+        entry.balances = rows(data, ['balances'])
+        entry.ts = Date.now()
+        return { balances: entry.balances }
+      } catch (e) {
+        if (
+          this.spotAccountCache === entry &&
+          this.api.account === account &&
+          entry.ts > 0 &&
+          Date.now() - entry.ts < 900_000
+        ) {
+          return {
+            balances: entry.balances,
+            staleAccountNotice: this.api.isRateLimited?.(Date.now(), 'spot')
+              ? '币安现货 MCP 通道限流冷却中，暂显示上次缓存余额'
+              : '账户更新失败，暂显示上次缓存余额',
+          }
+        }
+        if (this.spotAccountCache === entry) this.spotAccountCache = null
+        throw e
+      } finally {
+        entry.inFlight = undefined
+      }
+    })()
+    return entry.inFlight
+  }
+
+  private displayReads?: Map<string, Promise<any>>
+  // Display only. Trade validation continues to call the original gateway.
+  private displayGateway(): Gateway {
+    const api = this.api
+    const pending = (this.displayReads ??= new Map())
+    return {
+      get account() {
+        return api.account
+      },
+      catalog: api.catalog,
+      writable: api.writable,
+      invoke: api.invoke.bind(api),
+      read: (name, args = {}, ms) => {
+        const key = JSON.stringify([api.account, name, args, ms])
+        const existing = pending.get(key)
+        if (existing) {
+          requestLimits(this.store).count('merged')
+          return existing
+        }
+        const task = api.read(name, args, ms).finally(() => {
+          if (pending.get(key) === task) pending.delete(key)
+        })
+        pending.set(key, task)
+        return task
+      },
+    }
+  }
+
+  async account(v: Dict, display = false) {
     const m = v.market === 'cm' ? 'cm' : market(v.market),
       s = v.symbol ? tradeSymbol(m, String(v.symbol).trim()) : undefined
     if (['history', 'fills'].includes(v.kind)) check(s, '查询历史订单或成交必须提供完整交易对 symbol')
@@ -298,7 +431,10 @@ export class Assistant {
       kinds.map(async (kind) => {
         if (!Object.hasOwn(labels, kind)) throw Error('不支持的查询')
         try {
-          let rows = await accountRows(this.api, m, kind, s)
+          const spot = display && m === 'spot' && kind === 'balances' ? await this.spotBalances() : undefined
+          if (spot?.staleAccountNotice) data.staleAccountNotice = spot.staleAccountNotice
+          let rows: Dict[] =
+            spot?.balances ?? (await accountRows(display ? this.displayGateway() : this.api, m, kind, s))
           if (this.stopped || this.api.account !== account) throw Error('授权已切换')
           if (s && kind !== 'balances') rows = rows.filter((r) => r.symbol === s)
           if (kind === 'balances')
@@ -346,12 +482,28 @@ export class Assistant {
           port.env === 'paper' && dailyLossTriggered
             ? `[模拟盘日亏复盘提醒] 当日累计净盈亏 ${snap.dailyNetPnlUsdt.toFixed(2)} USDT 已触及复盘阈值 -${cfg.maxDailyLossUsdt} USDT（模拟培养模式未锁盘，请先深度复盘亏损原因后再决定后续操作）`
             : undefined
+        let marginModeNotice: string | undefined
+        if (port.env === 'live' && snap.multiAssetsMargin === false && snap.assets && cfg.symbolWhitelist.length > 0) {
+          const reqAssets = [...new Set(cfg.symbolWhitelist.map((s) => inferUmMarginAsset(s)))]
+          const reqAvail = reqAssets.reduce((acc, a) => acc + Number(snap.assets?.[a]?.availableBalance ?? 0), 0)
+          const fundedOthers = Object.values(snap.assets).filter(
+            (a) =>
+              !reqAssets.includes(a.asset) &&
+              USD_STABLE_MARGIN_ASSETS.has(a.asset) &&
+              a.availableBalance > 0.01,
+          )
+          if (reqAvail <= 0 && fundedOthers.length > 0) {
+            const otherText = fundedOthers.map((a) => `${a.availableBalance.toFixed(2)} ${a.asset}`).join('、')
+            marginModeNotice = `当前账户处于单资产保证金模式，白名单合约（${cfg.symbolWhitelist.join(', ')}）所需保证金 ${reqAssets.join('/')} 可用为 0，而账户可用资金位于 ${otherText}。请将白名单改为对应计价合约（如 BTCUSDC, ETHUSDC）或在币安开启联合保证金模式。`
+          }
+        }
         return {
           authMode: cfg.mode,
           autonomousEnabled: !cfg.paused,
           circuitBroken,
           dailyLossTriggered,
           ...(riskAdvisory ? { riskAdvisory } : {}),
+          ...(marginModeNotice ? { marginModeNotice } : {}),
           riskConfig: cfg,
           account: snap,
           activePlans,
@@ -478,6 +630,11 @@ export class Assistant {
   }
 
   async panel(op: string, v: Dict) {
+    if (op === 'account_orders' || op === 'account_overview')
+      return this.account(
+        { market: 'um', ...v, kind: op === 'account_overview' ? undefined : v.kind || 'open' },
+        true,
+      )
     if (op === 'researchReconcile') {
       check(this.api.ready, '请连接账户')
       const range = v.from != null || v.to != null ? { from: v.from, to: v.to } : undefined
@@ -575,8 +732,30 @@ export class Assistant {
               cur.mode === 'live'
                 ? 'live:uid:' + (cur.boundLiveUid || this.store.uid(this.api.account) || 'unbound')
                 : 'paper:default'
-            const port = cur.mode === 'paper' ? this.paperUm : this.api.ready ? this.liveUm : null
-            const snap = port ? await port.getAccountSnapshot(undefined, { includeDailyPnl: false }).catch(() => null) : null
+            const port: UmExecutionPort | null =
+              cur.mode === 'paper' ? this.paperUm : this.api.ready ? this.liveUm : null
+            const revision = port?.accountRevision
+            const snap = port
+              ? await port
+                  .getAccountSnapshot(undefined, {
+                    includeDailyPnl: false,
+                    urgent: true,
+                    requireAlgoOrders: cur.mode === 'live',
+                  })
+                  .catch(() => null)
+              : null
+            if (
+              cur.mode === 'live' &&
+              (!port ||
+                !snap ||
+                snap.accountKey !== curAccountKey ||
+                port.accountKey() !== curAccountKey ||
+                revision !== port.accountRevision ||
+                !Array.isArray(snap.openOrders) ||
+                !Array.isArray(snap.openAlgoOrders))
+            ) {
+              throw Error('暂时无法核实实盘账户挂单，请稍后重试。已保留当前模式。')
+            }
 
             // R5-17: Re-evaluate local unfinished plans AFTER awaiting snapshot!
             const counts = { ...this.plans.getUnfinishedPlanSummary(cur.mode, curAccountKey) }
@@ -677,6 +856,9 @@ export class Assistant {
         check(!this.smart.list().some((t) => t.active), '请先停止智能平仓')
         this.recorder.stop()
         this.research.switchAccount()
+        this.displayReads?.clear()
+        this.spotAccountCache = null
+        this.liveUm.invalidateCaches()
         await this.api.disconnect()
         this.trades.clear()
         return true
@@ -748,7 +930,28 @@ export class Assistant {
         return this.api.answer(v)
       case 'snapshot': {
         check(Object.hasOwn(venues, v.venue), '请选择市场')
-        return snapshot(this.api, v.venue, v.symbol)
+        const venue = v.venue as 'spot' | 'futures_usds' | 'futures_coin'
+        const sym = String(v.symbol || '').trim().toUpperCase()
+        const feedMkt = venue === 'spot' ? 'spot' : venue === 'futures_usds' ? 'um' : null
+        return snapshot(this.displayGateway(), venue, sym, {
+          ...(feedMkt
+            ? {
+                rules: async () => {
+                  const symbols = await this.feed.info(feedMkt, true)
+                  return readRules({ symbols }, sym)
+                },
+                book: async () => {
+                  const wsBook = this.feed.peekTapeBook(feedMkt, sym)
+                  if (wsBook?.askPrice || wsBook?.bidPrice) return wsBook
+                  const root = feedMkt === 'spot' ? spotBase + '/api/v3' : umBase + '/fapi/v1'
+                  const bt = await this.feed.get(`${root}/ticker/bookTicker?symbol=${encodeURIComponent(sym)}`, 2500)
+                  const row = Array.isArray(bt) ? bt.find((x: Dict) => x.symbol === sym) : bt
+                  return row?.askPrice || row?.bidPrice ? { askPrice: row.askPrice, bidPrice: row.bidPrice } : undefined
+                },
+              }
+            : {}),
+          ...(venue === 'spot' ? { spotAccount: () => this.spotBalances() } : {}),
+        })
       }
       case 'draft': {
         await this.api.ensureAuthorization()
@@ -775,6 +978,10 @@ export class Assistant {
       }
       case 'confirm': {
         const result = await this.trades.start(v.id, v.nonce, false)
+        this.displayReads?.clear()
+        this.spotAccountCache = null
+        if (/change(Position|MultiAssets)Mode/.test(result.draft.name)) this.liveUm.invalidateCaches()
+        else this.liveUm.invalidateAccount()
         if (result.draft.task) this.store.set('smartPrefs', { ...result.draft.smart, marketFinish: false })
         return result
       }
@@ -804,6 +1011,8 @@ export class Assistant {
     this.api.stop()
     this.news.stop()
     this.vault.close()
+    clearInterval(this.statsTimer)
+    this.limits.flush()
     this.store.close()
   }
 }

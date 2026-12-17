@@ -32,7 +32,7 @@ export const newsKeyword = (q: unknown) =>
   String(q || '')
     .trim()
     .toUpperCase()
-    .replace(/^(.+)USDT$/, '$1')
+    .replace(/^(.+)USD[TC]$/, '$1')
 export const defaults: Dict = { spot: 'BTCUSDC', um: 'BTCUSDT', cm: 'BTCUSD_PERP' }
 export function tradeSymbol(m: string, value: unknown) {
   if (!Object.hasOwn(defaults, m)) throw Error('市场无效')

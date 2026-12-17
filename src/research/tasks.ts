@@ -1,3 +1,4 @@
+import type { PublicAccess } from '../shared/requestLimits'
 import { market, period, type Dict } from '../shared/model'
 import type { Bar } from '../market/analysis'
 import { Ledger } from './ledger'
@@ -207,7 +208,7 @@ export function reportSlice(r: Dict | null, v: Dict) {
     out.selectedRow = r.rows.find((x: Dict) => x.symbol === v.symbolDetail)
   return out
 }
-export async function runWork(w: Work, progress: Progress = () => {}): Promise<any> {
+export async function runWork(w: Work, progress: Progress = () => {}, access?: PublicAccess): Promise<any> {
   const { home, cfg, watch, op, account, v, id } = w
   const ledger = new Ledger(home)
   let history: History | undefined
@@ -256,7 +257,7 @@ export async function runWork(w: Work, progress: Progress = () => {}): Promise<a
     }
     let done = 0,
       total = 1
-    const h = (history = new History(cfg, watch, (label) => progress(label, done, total)))
+    const h = (history = new History(cfg, watch, (label) => progress(label, done, total), fetch, access))
     if (op === 'inventory') return h.inventory()
     if (op === 'purge') {
       const s = source(v)
@@ -378,6 +379,7 @@ export async function runWork(w: Work, progress: Progress = () => {}): Promise<a
                 similarity: match ? 100 : Math.min(99, Math.round((passed.length / tests.length) * 100)),
               })
             } catch (e: any) {
+              if ([429, 418, 451].includes(e.status)) throw e
               errorsByVersion[version.id] = e.message
             }
           }
@@ -396,6 +398,7 @@ export async function runWork(w: Work, progress: Progress = () => {}): Promise<a
           }
           ledger.attach(account, f, hash, snap)
         } catch (e: any) {
+          if ([429, 418, 451].includes(e.status)) throw e
           failed.add(hash)
           errors.push(f.symbol + ' ' + e.message)
         }
@@ -435,7 +438,7 @@ export async function runWork(w: Work, progress: Progress = () => {}): Promise<a
       const scope = v.scope ?? 'single'
       requireOK(m !== 'spot' || !needsCapital(model), '现货不适用合约资金因子，请修改模型')
       requireOK(['long', 'short'].includes(v.direction ?? 'long'), '评分方向无效')
-      requireOK(['USDT', 'all'].includes(v.quote ?? 'USDT'), '计价范围无效')
+      requireOK(['USDT', 'USDC', 'all'].includes(v.quote ?? 'USDT'), '计价范围无效')
       requireOK(['single', 'watch', 'market'].includes(scope), '评分范围无效')
       const pairs =
         scope === 'single'
@@ -547,7 +550,7 @@ export async function runWork(w: Work, progress: Progress = () => {}): Promise<a
           try {
             if (!(await h.ensure(s, t, end)).length) sub.set(t, h.read(s, t, end) as Bar[])
           } catch (e: any) {
-            if (e.status === 429 || e.status === 418) break
+            if (e.status === 429 || e.status === 418) throw e
           }
         }
         if (sub.size) result = run()

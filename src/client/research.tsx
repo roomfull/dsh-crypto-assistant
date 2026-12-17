@@ -372,7 +372,7 @@ function Scores(ctx: Context & { lib: Dict }) {
         <Options value={direction} onChange={D} items={{ long: '按多头排序', short: '按空头排序' }} />
       )}
       {scope === 'market' && (
-        <Options value={quote} onChange={U} items={{ USDT: 'USDT 计价', all: '全部计价' }} />
+        <Options value={quote} onChange={U} items={{ USDT: 'USDT 计价', USDC: 'USDC 计价', all: '全部计价' }} />
       )}
       <button
         className="accent"

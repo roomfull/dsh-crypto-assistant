@@ -176,6 +176,23 @@ function Book({ t, fill, snap }: { t?: Dict; fill: (p: string) => void; snap?: D
   )
 }
 
+function inferSymbolQuote(sym: string, cm: boolean): string {
+  if (cm) return 'USD'
+  const base = String(sym || '').trim().toUpperCase().split('_')[0]
+  return (
+    ['USDC', 'USDT', 'FDUSD', 'BFUSD', 'BTC', 'ETH', 'BNB'].find((q) => base.endsWith(q) && base.length > q.length) ||
+    'USDT'
+  )
+}
+
+function compactAccountError(err?: string): string {
+  if (!err) return ''
+  if (/-1003|请求受限|限流保护冷却中|Too much request weight|Way too many requests/i.test(err)) {
+    return '币安 MCP 通道当前请求权重受限 (-1003)，实时盘口正常，账户余额稍后自动恢复'
+  }
+  return err
+}
+
 export function MobileTicket({
   ctx,
   tool,
@@ -216,15 +233,15 @@ export function MobileTicket({
   useEffect(() => {
     if (ref) ref.current = offline && !spot && value ? { venue, symbol: s, unit, value } : undefined
   }, [offline, venue, s, unit, value])
-  const state = useData(offline ? 'publicRules' : 'snapshot', { venue, market: m, symbol: s }, 18000, rev)
+  const state = useData(offline ? 'publicRules' : 'snapshot', { venue, market: m, symbol: s }, spot ? 30000 : 18000, rev)
   const quotes = useData('tape', { market: m, symbol: s }, 1000, rev)
   const raw = state.data
   const valid = (d?: Dict) => d?.symbol === s && d.venue === venue
   const primary = valid(raw) && raw.account === status.account ? raw : undefined
   const fallback = useData(
-    !offline && !spot && !primary && (state.error || raw) ? 'publicRules' : '',
+    !offline && !primary && (state.error || raw) ? 'publicRules' : '',
     { venue, market: m, symbol: s },
-    18000,
+    spot ? 30000 : 18000,
     rev,
   )
   const snap = primary ?? (valid(fallback.data) ? fallback.data : undefined)
@@ -300,9 +317,10 @@ export function MobileTicket({
       ? snap?.closable?.[side === 'SELL' ? 'LONG' : 'SHORT']
       : snap?.freeMargin
   const coin = spot ? (side === 'BUY' ? snap?.quote : snap?.base) : close ? snap?.unit : snap?.marginAsset
-  const quoteLabel = snap?.quote || (cm ? 'USD' : 'USDT')
+  const inferredQuote = inferSymbolQuote(s, cm)
+  const quoteLabel = snap?.quote || inferredQuote
   const unitLabel = snap?.unit || (cm ? '张' : '')
-  const marginLabel = snap?.marginAsset || 'USDT'
+  const marginLabel = snap?.marginAsset || inferredQuote
   const units: Dict = {
     ...(!spot && !close ? { margin: '初始保证金 · ' + marginLabel } : {}),
     quote:
@@ -429,12 +447,18 @@ export function MobileTicket({
         />
       )}
       {test && <div className="warn">官方测试单 · {tool.name} · 不进入撮合</div>}
-      {!t && <small>{quotes.error || '正在读取盘口…'}</small>}
+      {!t && <small>{compactAccountError(quotes.error) || '正在读取盘口…'}</small>}
       {(primary || t) && (
         <small>
           {primary && '账户 ' + new Date(primary.ts).toLocaleTimeString()}
-          {t && ' · 盘口 ' + new Date(t.ts).toLocaleTimeString()}
-          {(quotes.error || state.error) && ' · 更新失败，显示上次数据'}
+          {t && (primary ? ' · ' : '') + '盘口 ' + new Date(t.ts).toLocaleTimeString()}
+          {quotes.error
+            ? ' · 盘口更新失败，显示上次数据'
+            : primary?.staleAccountNotice
+              ? ' · ' + primary.staleAccountNotice
+              : state.error && primary
+                ? ' · 余额更新受限，显示上次数据'
+                : ''}
         </small>
       )}
       <div className={'sheet21 ' + (depth ? '' : 'fold21')}>
@@ -465,8 +489,12 @@ export function MobileTicket({
             />
           )}
           {!spot && !offline && !primary?.leverage && (
-            <small>{state.error || '未读取到账户杠杆，暂按 ' + multiple + '× 换算，可点击上方调整实盘杠杆'}</small>
+            <small>
+              {compactAccountError(state.error) ||
+                '未读取到账户杠杆，暂按 ' + multiple + '× 换算，可点击上方调整实盘杠杆'}
+            </small>
           )}
+          {spot && !offline && !primary && state.error && <small>{compactAccountError(state.error)}</small>}
           {dual && (
             <Options
               value={side}
@@ -517,7 +545,7 @@ export function MobileTicket({
           )}
           <Wait
             ready={snap || !offline}
-            error={(!snap && (fallback.error || state.error || (raw ? '账户快照已过期' : ''))) || ''}
+            error={(!snap && compactAccountError(fallback.error || state.error || (raw ? '账户快照已过期' : ''))) || ''}
           >
             <label className="amount21">
               <select aria-label="下单单位" value={unit} onChange={(e) => reset(e.target.value as any)}>

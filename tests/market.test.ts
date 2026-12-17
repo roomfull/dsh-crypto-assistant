@@ -63,7 +63,7 @@ test('榜单按可用数据排序并保留覆盖率', () => {
   assert.equal(rank(rows, { sort: 'change', asc: true }).rows[0].change, -5)
   assert.equal(rank(rows, { q: 'eth', minVolume: 80 }).total, 1)
 })
-test('后台轮询遇限流进入等待，用户前台请求不被整站封禁', async (t) => {
+test('前后台共享同一受限来源的冷却，不影响其他来源', async (t) => {
   const db = new Store(':memory:')
   t.after(() => db.close())
   let calls = 0
@@ -71,9 +71,12 @@ test('后台轮询遇限流进入等待，用户前台请求不被整站封禁',
     calls++
     throw Object.assign(new Error('等待'), { status: 429, delay: 60 })
   })
-  for (const path of ['a', 'b']) await assert.rejects(feed.get('https://example.com/' + path, 0, true), /等待/)
+  for (const path of ['a', 'b'])
+    await assert.rejects(feed.get('https://example.com/' + path, 0, true), /等待|受限/)
   assert.equal(calls, 1)
-  await assert.rejects(feed.get('https://example.com/c', 0, false), /等待/)
+  await assert.rejects(feed.get('https://example.com/c', 0, false), /受限/)
+  assert.equal(calls, 1)
+  await assert.rejects(feed.get('https://other.example.com/a', 0, false), /等待/)
   assert.equal(calls, 2)
 })
 test('价格提醒需穿越阈值，恢复时补报，15秒内大幅插针不二次触发，冷却期后退回另一侧才重新武装', (t) => {

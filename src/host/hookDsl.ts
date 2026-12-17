@@ -298,6 +298,34 @@ function extractOperandField(op: unknown): string {
   return ''
 }
 
+// Only skip candles for expressions whose operands are all live quote fields.
+export function hookQuoteNeeds(expr: HookExpr) {
+  const needs = { bars: false, book: false, price: false }
+  const visit = (d: Dict) => {
+    if (d.sequence || d.smc) needs.bars = true
+    if (d.all || d.any || d.not || d.sequence || d.expr) {
+      for (const child of [...(d.all ?? []), ...(d.any ?? []), ...(d.sequence ?? [])]) visit(child)
+      if (d.not) visit(d.not)
+      if (d.expr) visit(d.expr)
+      return
+    }
+    for (const field of [
+      d.key ?? extractOperandField(d.left ?? d.field),
+      extractOperandField(d.right ?? d.value),
+    ]) {
+      if (!field) continue
+      if (['askPrice', 'bidPrice', 'spreadBps'].includes(field)) needs.book = true
+      else if (['lastPrice', 'markPrice'].includes(field)) needs.price = true
+      else if (!['fundingRate', 'change24h'].includes(field)) {
+        needs.bars = true
+        if (/^(positionPnl|mae|mfe)/.test(field)) needs.price = true
+      }
+    }
+  }
+  visit(expr)
+  return needs
+}
+
 export function analyzeCapitalDeps(expr: unknown): CapitalDeps {
   const deps: CapitalDeps = {
     needsMetrics: false,

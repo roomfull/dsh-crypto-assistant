@@ -159,7 +159,7 @@ export function SchemaForm({
   const read = !!tool.readOnly && !isExplicitWrite
   const dualAction = !blocked && !read && !isExplicitWrite
   const active = pro && !blocked && !read && pair && pair === a.symbol
-  const { data: raw, error } = useData(active ? 'snapshot' : '', { venue, symbol: pair }, 10000, ctx.rev)
+  const { data: raw, error } = useData(active ? 'snapshot' : '', { venue, symbol: pair }, spot ? 30000 : 12000, ctx.rev)
   const snap = active && raw?.symbol === a.symbol && raw.account === ctx.status.account ? raw : undefined
   const hedge = snap?.hedge
   const nativeSide = (side: string, close: boolean) => {

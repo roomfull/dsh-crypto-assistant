@@ -98,8 +98,8 @@ export function apply(ctx: any) {
     const properties = Object.fromEntries(params.split(' ').map((k) => [k, { type: type(k) }]))
     if ('quote' in properties)
       Object.assign(properties.quote, {
-        enum: ['USDT', 'all'],
-        description: '默认 USDT，all 为全部计价。搜索或自选自动包含其他计价。',
+        enum: ['USDT', 'USDC', 'all'],
+        description: '默认 USDT，可选 USDC，all 为全部计价。搜索或自选自动包含其他计价。',
       })
     if (key === 'account_orders') {
       Object.assign(properties.market, { enum: ['spot', 'um', 'cm'] })

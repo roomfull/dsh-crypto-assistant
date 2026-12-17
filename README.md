@@ -50,7 +50,7 @@
 固定版本、免编译，且完全跳过安装期脚本执行（含模拟盘旧表 `update_time → updated_at` 与早期持仓 `created_at` 自动无损迁移，无需重置模拟盘；升级前建议先备份本地数据库）：
 
 ```sh
-dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.2.4/dsh-crypto-assistant-3.2.4.tgz --ignore-scripts
+dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.2.7/dsh-crypto-assistant-3.2.7.tgz --ignore-scripts
 ```
 
 ### 方式二：直接从 GitHub 仓库一键安装
@@ -73,7 +73,7 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 
 | 模块 | 在哪里操作 | 核心能力说明 |
 | --- | --- | --- |
-| **全市场与扫描** | 顶部「市场」 | 切换永续或现货、收藏自选、过滤成交额。默认展示 USDT 计价，支持切换「全部计价」；内置 1 / 5 / 15 分钟短时涨跌、成交额放量倍数与 5 分钟 OI 异动排行。 |
+| **全市场与扫描** | 顶部「市场」 | 切换永续或现货、收藏自选、过滤成交额。默认展示 USDT 计价，支持切换「USDC 计价」与「全部计价」；内置 1 / 5 / 15 分钟短时涨跌、成交额放量倍数与 5 分钟 OI 异动排行。 |
 | **专业 K 线与盘口** | 点击任意交易对 →「行情」 | 1 分钟至 1 周周期；主图叠加 MA、EMA、BOLL、支撑压力及 SMC 图层（BOS / CHoCH、FVG、OB、扫取），副图切换成交量、MACD、RSI、KDJ、ATR；盘口页展示买卖深度与逐笔成交。 |
 | **合约衍生品指标** | 永续 →「行情 → 合约数据」 | 汇总标记价、指数价、资金费率与下次结算时间、持仓量（OI）、期现基差、全市场/大户多空比与主动买卖比。 |
 | **公告与快讯** | 顶部「资讯」 | 按币种或关键词实时检索币安官方公告与 PANews 快讯（例如输入 `BTCUSDT` 自动按 `BTC` 过滤），点击直达原文。 |
@@ -146,14 +146,21 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 
 ## 源码构建与自动化验证
 
-3.2.4 修复实盘模式后台高频高权重快照轮询触发币安 MCP `-1003` 限流封禁的问题（新增 `-1003` 解封时间解析与本地只读短路熔断器、持仓模式缓存、空仓无挂单轻量巡检及实盘 Hook 零 MCP 公共行情直连，后台 MCP 权重降低约 99%），支持 10 USDT 起自定义本金重置模拟盘，并将「提醒 → AI 唤醒与计划」中的 Hook 按监控中、已暂停和历史记录分组展示。下方示例适用于本地构建包。
+3.2.7 新增 USDC 计价与单/联合保证金分池校验、分市场独立限流冷却与请求统计，并进一步收敛实盘巡检挂单读取与止损失效复核边界。以下命令用于本地构建和验证 3.2.7：
+
+- 现货展示共用 20 秒余额缓存。合约巡检在私有流正常时复用未变化的挂单数据。成交及账户变化唤醒跨交易对敞口和日亏核验，收盘 Hook 按需取行情。
+- 止损失效后按交易对核实仓位。待核实期间告警并阻止计划加仓。退出实盘模式前必须核实遗留挂单，紧急暂停可独立生效。
+- 现货、U 本位、币本位 MCP 独立冷却。公开行情与研究任务按市场共享限制，遇 429、418 或 `-1003` 停止对应读取，保存冷却截止时间。研究任务恢复时错峰继续。
+- U 本位普通账户快照的余额、持仓、普通挂单、条件挂单及两类模式查询单次最多等待 12 秒。日损益和紧急订单回查仍为 6 秒，整次工具调用可能包含多个步骤。
+- 有请求活动时每分钟汇总到本地数据目录的 `request-stats.jsonl`。统计 MCP 工具调用、公开行情及研究读取、缓存命中和合并、限流及慢查询。无法推断托管服务端的实际 IP 总用量。
 
 ```sh
 npm ci
+node --import tsx scripts/rate-regression.mjs  # 本地模拟请求量回归，不连接交易所
 npm run check        # 依次执行 TypeScript 类型检查、离线单测、前后台构建与隔离环境冒烟测试
-npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.4.tgz
+npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.7.tgz
 # 退出 DeepSeek Harness 后安装本地构建
-dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.2.4.tgz" --offline --ignore-scripts
+dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.2.7.tgz" --offline --ignore-scripts
 ```
 
 如已安装 Playwright，可用 `node scripts/check-hook-panel.cjs` 离线检查提醒页。可选环境变量 `CHROME_BIN` 指定浏览器路径，`HOOK_PREVIEW_DIR` 指定已有截图目录。

@@ -882,6 +882,7 @@ export function Account(ctx: Context & { inline?: boolean }) {
               <small>快照 {time(d?.ts)}</small>
             </div>
           )}
+          {d?.staleAccountNotice && <p>{d.staleAccountNotice}</p>}
           <Wait ready={d} error={error || problems(d)}>
             {!rows.length && !problems(d) && <p>当前查询未返回明细</p>}
             {rows.map((r: Dict, i: number) => (

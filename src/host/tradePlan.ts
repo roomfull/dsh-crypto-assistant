@@ -6,7 +6,15 @@ import { addColumns, migrateSchema } from './schema'
 import { RiskGuard, utc8DayKey } from './riskGuard'
 import { ExchangeError, sanitizeMessage } from './catalog'
 import { check } from './rules'
-import { roundToStep, type UmAccountSnapshot, type UmExecutionPort, type UmOrder, type UmOrderEvent } from './autoGateway'
+import {
+  inferUmMarginAsset,
+  roundToStep,
+  USD_STABLE_MARGIN_ASSETS,
+  type UmAccountSnapshot,
+  type UmExecutionPort,
+  type UmOrder,
+  type UmOrderEvent,
+} from './autoGateway'
 import type { WorkspaceMirror } from './workspaceMirror'
 import type { Dict } from '../shared/model'
 
@@ -183,11 +191,102 @@ export class TradePlanManager {
   private lastLivePlanPatrolAt = new Map<string, number>()
   private ticking = false
 
-  notifyLiveStreamActivity() {
-    this.lastLiveDailyLossCheckAt = 0
-    this.lastLiveUnownedScanAt = 0
-    this.lastLivePlanPatrolAt.clear()
+  private streamConnected?: boolean
+  private patrolRound = 0
+  private patrol?: {
+    account: string
+    revision?: number
+    at: number
+    until: number
+    round: number
+    reusedOrders: boolean
+    task: Promise<UmAccountSnapshot | null>
   }
+  private patrolOrders?: Pick<UmAccountSnapshot, 'openOrders' | 'openAlgoOrders'> & {
+    account: string; revision: number; at: number
+  }
+  private dirtySymbols = new Map<string, boolean>() // true if an order event needs reconciliation
+  private changedAccount = ''
+  private accountRiskDirty = false
+  private dailyDirty = false
+  private dailyRetryAt = 0
+
+  setStreamConnected(connected: boolean) {
+    if (connected !== this.streamConnected) {
+      this.patrol = undefined
+      this.patrolOrders = undefined
+    }
+    this.streamConnected = connected
+  }
+
+  notifyLiveStreamActivity(event: { accountKey: string; symbols: string[]; reason: string; orderEvent?: boolean }) {
+    if (this.changedAccount !== event.accountKey) {
+      this.dirtySymbols.clear()
+      this.dailyRetryAt = 0
+      if (this.changedAccount) this.patrolOrders = undefined
+    }
+    this.changedAccount = event.accountKey
+    this.patrol = undefined
+    this.accountRiskDirty = true
+    if ((!event.orderEvent && event.reason !== 'ACCOUNT_CONFIG_UPDATE') || event.reason === 'TRADE') this.dailyDirty = true
+    if (event.orderEvent || !event.symbols.length || event.reason === 'MULTI_ASSETS_MODE_CHANGE')
+      this.patrolOrders = undefined
+    for (const symbol of event.symbols)
+      this.dirtySymbols.set(symbol, Boolean(event.orderEvent || this.dirtySymbols.get(symbol)))
+    if (!event.symbols.length || event.reason === 'MULTI_ASSETS_MODE_CHANGE') {
+      this.dirtySymbols.set('*', true)
+      this.lastLiveUnownedScanAt = 0
+    }
+  }
+
+  // Only passive monitoring may reuse a snapshot between ticks. Entry, close,
+  // protection and watchdog checks always request their own current state.
+  private patrolSnapshot(port: UmExecutionPort) {
+    const now = Date.now(),
+      account = port.accountKey(),
+      prev = this.patrol
+    const ttl = this.streamConnected ? 30_000 : 15_000
+    if (
+      prev &&
+      prev.account === account &&
+      prev.revision === port.accountRevision &&
+      now >= prev.at &&
+      now < prev.until
+    )
+      return prev
+    const orders = this.patrolOrders
+    const orderRevision = port.orderRevision
+    const reuse = this.streamConnected && orders?.account === account && orders.revision === orderRevision &&
+      now >= orders.at && now < orders.at + ttl ? orders : undefined
+    const task = port
+      .getAccountSnapshot(undefined, { includeDailyPnl: false, includeOpenOrders: !reuse, urgent: true })
+      .then((snap) => {
+        if (reuse) return { ...snap, openOrders: reuse.openOrders, openAlgoOrders: reuse.openAlgoOrders }
+        if (this.streamConnected && orderRevision !== undefined && port.orderRevision === orderRevision &&
+          this.patrol === current && snap.accountKey === account) {
+          this.patrolOrders = { account, at: now, revision: orderRevision,
+            openOrders: snap.openOrders, openAlgoOrders: snap.openAlgoOrders }
+        }
+        return snap
+      })
+      .catch(() => null)
+    const current = {
+      account,
+      revision: port.accountRevision,
+      at: now,
+      until: (reuse?.at ?? now) + ttl,
+      reusedOrders: Boolean(reuse),
+      round: this.patrolRound,
+      task,
+    }
+    // Don't cache a failed read for an entire patrol period.
+    void task.then((snap) => {
+      if (!snap && this.patrol === current) current.until = Date.now() + 2500
+    })
+    this.patrol = current
+    return current
+  }
+
   onWakeNotice?: (notice: PlanWakeNotice) => void
   onAlert?: (text: string) => void
 
@@ -641,6 +740,7 @@ export class TradePlanManager {
   }
 
   private savePlan(p: TradePlanRecord) {
+    if (TERMINAL_PLAN_STATES.has(p.status)) delete p.marketSnapshot.protectionPending
     p.updatedAt = Date.now()
     this.store.db
       .prepare(
@@ -995,7 +1095,7 @@ export class TradePlanManager {
   private syncExcursionFromOrderOrSnap(
     p: TradePlanRecord,
     orderOrEv?: { posMfeUsdt?: number; posMaeUsdt?: number } | null,
-    snap?: UmAccountSnapshot | null,
+    snap?: Pick<UmAccountSnapshot, 'positions'> | null,
   ) {
     if (orderOrEv?.posMfeUsdt != null && Number.isFinite(orderOrEv.posMfeUsdt)) {
       p.mfeUsdt = Math.max(p.mfeUsdt, orderOrEv.posMfeUsdt)
@@ -1348,6 +1448,7 @@ export class TradePlanManager {
     targetSymbol: string,
     targetSide: 'LONG' | 'SHORT',
     fallbackMarkPrice: number,
+    patrolSnapshot?: Promise<UmAccountSnapshot|null>,
   ): Promise<{
     otherExposureUsdt: number
     liveMarkPrice: number
@@ -1356,7 +1457,8 @@ export class TradePlanManager {
     quote: Awaited<ReturnType<UmExecutionPort['getMarketQuote']>> | null
   }> {
     const [snap, quote] = await Promise.all([
-      port.getAccountSnapshot(undefined, { includeDailyPnl: false }).catch(() => null),
+      patrolSnapshot ??
+        port.getAccountSnapshot(undefined, { includeDailyPnl: false, urgent: true }).catch(() => null),
       port.getMarketQuote(targetSymbol).catch(() => null),
     ])
     const nowMs = Date.now()
@@ -1602,6 +1704,30 @@ export class TradePlanManager {
     return { delta, sliceExitPrice, nextPlanAvgExitPrice }
   }
 
+  private assertLiveSingleAssetMarginSufficient(
+    snap: UmAccountSnapshot,
+    symbol: string,
+    marginAssetHint: string | undefined,
+    requiredMargin: Decimal,
+  ) {
+    if (snap.env !== 'live' || snap.multiAssetsMargin !== false || !snap.assets) return
+    const assetKeys = Object.keys(snap.assets)
+    if (!assetKeys.length) return
+    const marginAsset = inferUmMarginAsset(symbol, marginAssetHint)
+    const avail = Number(snap.assets[marginAsset]?.availableBalance ?? 0)
+    if (new Decimal(avail).plus('0.000001').gte(requiredMargin)) return
+    const otherStables = Object.values(snap.assets)
+      .filter((a) => a.asset !== marginAsset && USD_STABLE_MARGIN_ASSETS.has(a.asset) && a.availableBalance > 0.01)
+      .map((a) => `${a.availableBalance.toFixed(2)} ${a.asset}`)
+    const otherHint = otherStables.length
+      ? `；当前账户另有可用 ${otherStables.join('、')}，请改用对应结算合约（如 *USDC）或在币安开启联合保证金模式`
+      : ''
+    check(
+      false,
+      `单资产保证金预检拦截：${symbol} 需使用 ${marginAsset} 作为保证金（本次预计初始保证金 ${requiredMargin.toFixed(2)} ${marginAsset}，当前可用 ${avail.toFixed(2)} ${marginAsset}${otherHint}）`,
+    )
+  }
+
   async openPlan(
     input: Dict,
     meta: { sessionId?: string; modelId?: string } = {},
@@ -1643,7 +1769,7 @@ export class TradePlanManager {
     return this.risk.mutex.run(envKey, async () => {
       let [quote, snap, actualLeverage] = await Promise.all([
         port.getMarketQuote(symbol),
-        port.getAccountSnapshot(),
+        port.getAccountSnapshot(undefined, { urgent: true }),
         port.getSymbolLeverage(symbol),
       ])
       let now = Date.now()
@@ -1761,9 +1887,10 @@ export class TradePlanManager {
 
       const finalQty = roundToStep(rawQty.toFixed(), quote.stepSize, 'down')
       check(new Decimal(finalQty).gte(quote.minQty || '0.00001'), `换算后数量 ${finalQty} 小于最小下单量 ${quote.minQty}`)
+      const quoteUnit = quote.quoteAsset || inferUmMarginAsset(symbol)
       check(
         new Decimal(finalQty).mul(formattedEntryPrice).gte(quote.minNotional || 5),
-        `名义金额不足最小限制 ${quote.minNotional} USDT`,
+        `名义金额不足最小限制 ${quote.minNotional} ${quoteUnit}`,
       )
 
       let { openEntryOrders, effectiveExistingPositions } = this.collectAccountExposureContext(
@@ -1778,7 +1905,7 @@ export class TradePlanManager {
           this.emitDailyLossReviewWakeupIfNeeded(port.env, envKey, sessionId, symbol, snap.dailyNetPnlUsdt)
         }
         try {
-          return this.risk.validateOpenPlan({
+          const out = this.risk.validateOpenPlan({
             envKey,
             symbol,
             side,
@@ -1794,6 +1921,13 @@ export class TradePlanManager {
             dailyNetPnlUsdt: snap.dailyNetPnlUsdt,
             now: checkNow,
           })
+          this.assertLiveSingleAssetMarginSufficient(
+            snap,
+            symbol,
+            quote.marginAsset,
+            new Decimal(finalQty).mul(entryRefPx).div(Math.max(1, desiredLev)),
+          )
+          return out
         } catch (e) {
           this.recordDecisionInternal({
             env: port.env,
@@ -1829,7 +1963,10 @@ export class TradePlanManager {
           preSubmitCfg.mode === port.env && !preSubmitCfg.paused,
           '硬风控拦截：开仓准备期间已触发紧急暂停或授权模式变更，已中止发送委托',
         )
-        ;[quote, snap] = await Promise.all([port.getMarketQuote(symbol), port.getAccountSnapshot()])
+        ;[quote, snap] = await Promise.all([
+          port.getMarketQuote(symbol),
+          port.getAccountSnapshot(undefined, { urgent: true }),
+        ])
         localActivePlans = this.listPlans({ env: port.env, accountKey: envKey, activeOnly: true, limit: 200 })
         assertNoConflictingSymbolState(snap, localActivePlans)
         ;({ openEntryOrders, effectiveExistingPositions } = this.collectAccountExposureContext(
@@ -2043,6 +2180,7 @@ export class TradePlanManager {
         p0 && !TERMINAL_PLAN_STATES.has(p0.status) && p0.status !== 'EMERGENCY_CLOSING',
         '交易计划已结束或处于紧急平仓中，无法执行加仓',
       )
+      check(!p0.marketSnapshot.protectionPending, '止损保护待核实，暂不可加仓')
       const curFilled = new Decimal(p0.filledQty || '0')
       const curClosed = new Decimal(p0.closedQty || '0')
       let openExposure = Decimal.max(0, curFilled.minus(curClosed))
@@ -2166,7 +2304,7 @@ export class TradePlanManager {
       )
       let [quote, snap, liveSymbolLeverage] = await Promise.all([
         port.getMarketQuote(pCurrent.symbol),
-        port.getAccountSnapshot(),
+        port.getAccountSnapshot(undefined, { urgent: true }),
         port.getSymbolLeverage(pCurrent.symbol),
       ])
       const snapPos = snap.positions.find((x) => x.symbol === pCurrent.symbol && x.side === pCurrent.side)
@@ -2243,9 +2381,10 @@ export class TradePlanManager {
       )
       if (quote.minNotional > 0) {
         const notional = finalAddQtyDec.mul(refAddPx)
+        const quoteUnit = quote.quoteAsset || inferUmMarginAsset(pCurrent.symbol)
         check(
           notional.gte(quote.minNotional),
-          `加仓名义金额 ${notional.toFixed(2)} USDT 低于交易对最小门槛 ${quote.minNotional} USDT`,
+          `加仓名义金额 ${notional.toFixed(2)} ${quoteUnit} 低于交易对最小门槛 ${quote.minNotional} ${quoteUnit}`,
         )
       }
 
@@ -2276,6 +2415,12 @@ export class TradePlanManager {
         dailyNetPnlUsdt: snap.dailyNetPnlUsdt,
         now,
       })
+      this.assertLiveSingleAssetMarginSufficient(
+        snap,
+        pCurrent.symbol,
+        quote.marginAsset,
+        finalAddQtyDec.mul(refAddPx).div(Math.max(1, effectiveLeverage)),
+      )
 
       // If SL or TP was tightened/updated alongside add, apply to existing openExposure BEFORE sending add order!
       const didUpdateProtection = nextSlPrice !== pCurrent.stopLossPrice || nextTpPrice !== pCurrent.takeProfitPrice
@@ -2388,7 +2533,7 @@ export class TradePlanManager {
       if (didUpdateProtection) {
         ;[quote, snap, liveSymbolLeverage] = await Promise.all([
           port.getMarketQuote(pCurrent.symbol),
-          port.getAccountSnapshot(),
+          port.getAccountSnapshot(undefined, { urgent: true }),
           port.getSymbolLeverage(pCurrent.symbol),
         ])
         now = Date.now()
@@ -2437,6 +2582,12 @@ export class TradePlanManager {
         dailyNetPnlUsdt: snap.dailyNetPnlUsdt,
         now,
       })
+      this.assertLiveSingleAssetMarginSufficient(
+        snap,
+        pCurrent.symbol,
+        quote.marginAsset,
+        finalAddQtyDec.mul(postWaitRefAddPx).div(Math.max(1, latestEffLev)),
+      )
 
       const addClientId = makeClientId('dshADD')
       let prevEntryType = p0.entryType
@@ -2451,6 +2602,7 @@ export class TradePlanManager {
           cur && !TERMINAL_PLAN_STATES.has(cur.status) && cur.status !== 'EMERGENCY_CLOSING',
           '加仓准备期间交易计划已结束或进入紧急平仓，已中止发送加仓委托',
         )
+        check(!cur.marketSnapshot.protectionPending, '止损保护待核实，暂不可加仓')
         const latestOpen = Decimal.max(0, new Decimal(cur.filledQty).minus(cur.closedQty))
         check(
           latestOpen.gt(0) &&
@@ -2527,8 +2679,10 @@ export class TradePlanManager {
               cur.entryType = prevEntryType
               cur.entryPrice = prevEntryPrice
               cur.expiresAt = prevExpiresAt
-              cur.status = 'PROTECTED'
-              cur.lastError = '加仓委托被拒（原仓位保护继续有效）· ' + sanitizeMessage(e.message)
+              if (!cur.marketSnapshot.protectionPending && cur.status !== 'EMERGENCY_CLOSING') {
+                cur.status = 'PROTECTED'
+                cur.lastError = '加仓委托被拒（原仓位保护继续有效）· ' + sanitizeMessage(e.message)
+              }
               this.savePlan(cur)
             }
           })
@@ -2731,7 +2885,7 @@ export class TradePlanManager {
    * Guarantees:
    * - No SQLite write transaction is ever held across network `await`s;
    * - Pre-settles any missed in-flight `closeClientId` / `entryClientId` fills on the active plan (`03, 04`);
-   * - Fetches live whole-account position snapshot (`getAccountSnapshot(undefined, { includeDailyPnl: false })`)
+   * - Fetches live whole-account position snapshot (`getAccountSnapshot(undefined, { includeDailyPnl: false, urgent:true })`)
    *   to anchor actual net direction, quantity, and post-zero-crossing `entryPrice` (`S4`);
    * - Commits target/revived plan updates AND `handoff.state = 'APPLIED'` in ONE atomic synchronous SQLite transaction
    *   so crash recovery can NEVER double-credit `0.020 -> 0.030` (Audit Gap #2 & `22, 23`);
@@ -4309,11 +4463,30 @@ export class TradePlanManager {
     )
   }
 
-  private async ensureProtection(planId: string, port: UmExecutionPort, opts?: { criticalAlert?: string }) {
+  // Persist alongside the plan. An old entry acknowledgement is not proof of current exposure.
+  private markProtectionPending(p: TradePlanRecord, status: string) {
+    if (p.marketSnapshot.protectionPending) {
+      if (INVALID_PROTECTION_STATES.has(status) && p.marketSnapshot.protectionPending !== status) {
+        p.marketSnapshot.protectionPending = status
+        this.savePlan(p)
+      }
+      return
+    }
+    p.marketSnapshot.protectionPending = status
+    p.status = 'PROTECTING'
+    p.lastError = '原止损已失效，保护待核实，暂停加仓'
+    this.savePlan(p)
+    this.emitCriticalNotice(p, p.symbol + ' ' + p.lastError, 'PLAN_PROTECTION_UNVERIFIED')
+  }
+
+  private async ensureProtection(planId: string, port: UmExecutionPort,
+    opts?: { criticalAlert?: string; verified?: () => boolean }) {
     let triggerEmergency = false
     await this.withPlanLock(planId, async () => {
       const p = this.getPlan(planId)
       if (!p || TERMINAL_PLAN_STATES.has(p.status) || p.status === 'EMERGENCY_CLOSING') return
+      if (opts?.verified && !opts.verified()) return
+      if (p.marketSnapshot.protectionPending && !opts?.verified) return
       const openExposure = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
       if (openExposure.lte(0)) return
 
@@ -4378,6 +4551,7 @@ export class TradePlanManager {
             p.slOrderId = qProt.orderId
             p.slCoveredQty = openExposure.toFixed()
             p.lastProtectedAt = Date.now()
+            delete p.marketSnapshot.protectionPending
             this.savePlan(p)
             if (oldSlCid && oldSlCid !== p.slClientId) {
               await this.cancelAndTrackProtection(p, port, { clientOrderId: oldSlCid, orderId: oldSlId, isAlgo: true })
@@ -4420,11 +4594,14 @@ export class TradePlanManager {
         }
       }
 
+      if (opts?.verified && !opts.verified()) return
+      delete p.marketSnapshot.protectionPending
       const needsSl = !p.slOrderId || !new Decimal(p.slCoveredQty).eq(openExposure)
       const needsTp = p.takeProfitPrice != null && (!p.tpOrderId || !new Decimal(p.tpCoveredQty).eq(openExposure))
 
       if (!needsSl && !needsTp) {
         if (p.status === 'PROTECTING') {
+          if (opts?.verified && p.lastError.includes('保护待核实')) p.lastError = ''
           p.status = 'PROTECTED'
         }
         this.savePlan(p)
@@ -4814,7 +4991,11 @@ export class TradePlanManager {
 
       try {
         let qtyToClose = openExposure
-        const snap = !isInitial ? await port.getAccountSnapshot(p.symbol, { includeDailyPnl: false }).catch(() => null) : null
+        const snap = !isInitial
+          ? await port
+              .getAccountSnapshot(p.symbol, { includeDailyPnl: false, urgent: true })
+              .catch(() => null)
+          : null
         if (snap) {
           this.syncExcursionFromOrderOrSnap(p, null, snap)
           const pos = snap.positions.find((x) => x.symbol === p.symbol && x.side === p.side)
@@ -5612,8 +5793,11 @@ export class TradePlanManager {
         if (!matchesCurrentSl && !matchesCurrentTp) return
 
         if (matchesCurrentSl) {
-          p.slOrderId = ''
-          p.slCoveredQty = '0'
+          if (port.env === 'live') this.markProtectionPending(p, ev.status)
+          else {
+            p.slOrderId = ''
+            p.slCoveredQty = '0'
+          }
           invalidatedLabel = '止损单'
         }
         if (matchesCurrentTp) {
@@ -5622,7 +5806,7 @@ export class TradePlanManager {
           if (!invalidatedLabel) invalidatedLabel = '止盈单'
         }
         p.status = 'PROTECTING'
-        p.lastError = `${invalidatedLabel}出现 ${ev.status}，正在自动核查持仓并补挂保护单`
+        if (!p.marketSnapshot.protectionPending) p.lastError = `${invalidatedLabel}出现 ${ev.status}，正在自动核查持仓并补挂保护单`
         this.savePlan(p)
       })
       if (invalidatedLabel) {
@@ -5646,8 +5830,12 @@ export class TradePlanManager {
         const p = this.getPlan(planId)
         check(p && !TERMINAL_PLAN_STATES.has(p.status), '交易计划已结束，无法修改保护单')
 
+        check(!p.marketSnapshot.protectionPending, '止损保护待核实，请等待持仓核验')
         // P0-8b: Fetch WHOLE-account snapshot (no symbol filter!) so floating losses on other symbols are included in dailyNetPnlUsdt!
-        const [quote, snap] = await Promise.all([port.getMarketQuote(p.symbol), port.getAccountSnapshot()])
+        const [quote, snap] = await Promise.all([
+          port.getMarketQuote(p.symbol),
+          port.getAccountSnapshot(undefined, { urgent: true }),
+        ])
         this.syncExcursionFromOrderOrSnap(p, null, snap)
         const newSl = input.stopLossPrice != null ? Number(roundToStep(Number(input.stopLossPrice), quote.tickSize, 'nearest')) : undefined
         const newTp = input.takeProfitPrice != null ? Number(roundToStep(Number(input.takeProfitPrice), quote.tickSize, 'nearest')) : undefined
@@ -6142,7 +6330,7 @@ export class TradePlanManager {
 
         const [quote, snap] = await Promise.all([
           port.getMarketQuote(p.symbol).catch(() => null),
-          port.getAccountSnapshot(p.symbol, { includeDailyPnl: false }).catch(() => null),
+          port.getAccountSnapshot(p.symbol, { includeDailyPnl: false, urgent: true }).catch(() => null),
         ])
         this.syncExcursionFromOrderOrSnap(p, null, snap)
 
@@ -6757,9 +6945,25 @@ export class TradePlanManager {
       return
     }
 
-    // P0-3 & P0-5b: Fetch account snapshot AFTER entryOrder & protection queries without requiring getIncomeHistory!
-    const curSnap = await port.getAccountSnapshot(updated.symbol, { includeDailyPnl: false }).catch(() => null)
-    if (!curSnap) return
+    // Remember a confirmed loss of protection BEFORE the fallible position read.
+    // A transport error alone is never evidence of a missing stop.
+    const invalidStop = slRes.ok && (!slOrder || INVALID_PROTECTION_STATES.has(slOrder.status) ||
+      (slOrder.status === 'FINISHED' && Number(slOrder.executedQty || 0) <= 0))
+    if (port.env === 'live' && (updated.slClientId || updated.status === 'PROTECTED') && invalidStop) {
+      await this.withPlanLock(planId, async () => {
+        const cur = this.getPlan(planId)
+        if (cur && !TERMINAL_PLAN_STATES.has(cur.status) && cur.status !== 'EMERGENCY_CLOSING' &&
+          cur.slClientId === updated.slClientId && new Decimal(cur.filledQty).gt(cur.closedQty))
+          this.markProtectionPending(cur, slOrder?.status || 'NOT_FOUND')
+      })
+    }
+    const curSnap = await (port.getProtectionPositions
+      ? port.getProtectionPositions(updated.symbol)
+      : port.getAccountSnapshot(updated.symbol, { includeDailyPnl: false, urgent: true })
+    ).catch(() => null)
+    if (!curSnap) return false
+    const current = 'current' in curSnap ? curSnap.current : () => true
+    if (!current() || port.accountKey() !== updated.accountKey) return false
 
     const curAfterCloseSync = this.getPlan(planId)!
     const curOpenExp = Decimal.max(0, new Decimal(curAfterCloseSync.filledQty).minus(curAfterCloseSync.closedQty))
@@ -6848,7 +7052,7 @@ export class TradePlanManager {
 
       await this.withPlanLock(planId, async () => {
         const cur = this.getPlan(planId)
-        if (cur && !TERMINAL_PLAN_STATES.has(cur.status)) {
+        if (cur && current() && !TERMINAL_PLAN_STATES.has(cur.status)) {
           this.syncExcursionFromOrderOrSnap(cur, null, curSnap)
           if (cur.pendingCancelOrders.length > 0) {
             await this.drainPendingCancels(cur, port)
@@ -6906,6 +7110,7 @@ export class TradePlanManager {
 
           // Sync external partial reduction or FINISHED algo partial fill (`S2`: 0.010 -> 0.006) so book exposure & SL always match real heldQty!
           // CRITICAL (`R8 P0-1`): Do NOT attribute `heldQty < curOpen` to an external partial close while any local TRIM/CLOSE `queryOrder` failed!
+          if (!current()) return
           const curOpen = Decimal.max(0, new Decimal(cur.filledQty).minus(cur.closedQty))
           if (!justFilledInThisPass && !anyPendingTrimQueryFailed && closeRes.ok && heldQty.lt(curOpen)) {
             const reduced = curOpen.minus(heldQty)
@@ -6937,7 +7142,8 @@ export class TradePlanManager {
       })
 
       const syncedPlan = this.getPlan(planId)!
-      if (TERMINAL_PLAN_STATES.has(syncedPlan.status)) return
+      if (TERMINAL_PLAN_STATES.has(syncedPlan.status) || syncedPlan.status === 'EMERGENCY_CLOSING') return
+      if (!current() || syncedPlan.slClientId !== updated.slClientId) return false
       const syncedOpenExp = Decimal.max(0, new Decimal(syncedPlan.filledQty).minus(syncedPlan.closedQty))
       const nowMs = Date.now()
       const slStatus = String(slOrder?.status || '').toUpperCase()
@@ -6974,29 +7180,37 @@ export class TradePlanManager {
           .get(syncedPlan.accountKey, planId),
       )
 
-      if (slMissing || tpMissing || hasPendingProtSubmit) {
+      // A lagging REST response cannot undo an explicit cancellation of the same stop.
+      const pendingStop = syncedPlan.marketSnapshot.protectionPending
+      if (pendingStop && (!slRes.ok || slInFlight ||
+        (INVALID_PROTECTION_STATES.has(pendingStop) && slStatus === 'NEW'))) return false
+      if (slMissing || tpMissing || hasPendingProtSubmit || syncedPlan.marketSnapshot.protectionPending) {
         const hadExistingSl = Boolean(syncedPlan.slClientId)
-        await this.withPlanLock(planId, async () => {
+        const ready = await this.withPlanLock(planId, async () => {
           const cur = this.getPlan(planId)
-          if (cur && !TERMINAL_PLAN_STATES.has(cur.status)) {
-            if (slMissing) {
-              cur.slOrderId = ''
-              cur.slCoveredQty = '0'
-            }
-            if (tpMissing) {
-              cur.tpOrderId = ''
-              cur.tpCoveredQty = '0'
-            }
-            cur.status = 'PROTECTING'
-            this.savePlan(cur)
+          if (!cur || TERMINAL_PLAN_STATES.has(cur.status) || cur.status === 'EMERGENCY_CLOSING' ||
+            !current() || cur.slClientId !== updated.slClientId || cur.tpClientId !== updated.tpClientId ||
+            cur.filledQty !== syncedPlan.filledQty || cur.closedQty !== syncedPlan.closedQty) return false
+          if (slMissing) {
+            cur.slOrderId = ''
+            cur.slCoveredQty = '0'
           }
+          if (tpMissing) {
+            cur.tpOrderId = ''
+            cur.tpCoveredQty = '0'
+          }
+          cur.status = 'PROTECTING'
+          this.savePlan(cur)
+          return true
         })
+        if (!ready) return false
         const critMsg =
           explicitCriticalAlert ||
           (slInvalidOrGone && hadExistingSl
             ? `[风控告警] ${syncedPlan.symbol} 检测到原止损单失效 (${slStatus || 'NOT_FOUND'}) 且仍有持仓 ${heldQty.toFixed()}，已自动补挂新止损 ${syncedPlan.stopLossPrice}`
             : undefined)
-        await this.ensureProtection(planId, port, critMsg ? { criticalAlert: critMsg } : undefined)
+        await this.ensureProtection(planId, port, { criticalAlert: critMsg, verified: current })
+        if (this.getPlan(planId)?.marketSnapshot.protectionPending) return false
       }
       return
     }
@@ -7034,6 +7248,7 @@ export class TradePlanManager {
     let needProtectNewEntryFill = false
     await this.withPlanLock(planId, async () => {
       const cur = this.getPlan(planId)
+      if (!current() || cur?.slClientId !== updated.slClientId || cur.status === 'EMERGENCY_CLOSING') return
       if (cur && !TERMINAL_PLAN_STATES.has(cur.status)) {
         if (cur.closeClientId) {
           const closeCancelRes = await this.cancelOrderVerified(
@@ -7135,10 +7350,10 @@ export class TradePlanManager {
    * 1) Reclaims any unowned real position that matches a previously timed-out/unconfirmed `dsh*` order in `quant_plan_orders`;
    * 2) Safely isolates genuinely unknown/manual external positions without flattening them, blocking conflicting AI opens/adds on that symbol and emitting a deduplicated CRITICAL alert.
    */
-  private async scanUnownedPositionsAndReclaim(port: UmExecutionPort): Promise<number> {
+  private async scanUnownedPositionsAndReclaim(port: UmExecutionPort, shared?: Promise<UmAccountSnapshot | null>): Promise<number> {
     const accountKey = port.accountKey()
-    const snap = await port
-      .getAccountSnapshot(undefined, { includeDailyPnl: false, includeOpenOrders: false })
+    const snap = shared ? await shared : await port
+      .getAccountSnapshot(undefined, { includeDailyPnl: false, includeOpenOrders: false, urgent: true })
       .catch(() => null)
     if (!snap) return 0
 
@@ -7351,16 +7566,26 @@ export class TradePlanManager {
   private async evaluatePassivePlanRisk(planId: string, port: UmExecutionPort): Promise<void> {
     const pre = this.getPlan(planId)
     if (!pre || TERMINAL_PLAN_STATES.has(pre.status) || pre.status === 'EMERGENCY_CLOSING') return
-    if (pre.status !== 'PROTECTED' && pre.status !== 'ENTRY_WORKING' && !pre.riskBreachReason) return
+    if (pre.status !== 'PROTECTED' && pre.status !== 'ENTRY_WORKING' &&
+      !pre.marketSnapshot.protectionPending && !pre.riskBreachReason) return
 
-    const { otherExposureUsdt, liveMarkPrice, freshDataOk } = await this.computeOtherSymbolExposureUsdt(
-      port,
-      pre.accountKey,
-      pre.symbol,
-      pre.side,
-      pre.avgEntryPrice || Number(pre.marketSnapshot?.markPrice || 0),
-    )
-    if (!freshDataOk || !(liveMarkPrice > 0)) return
+    const shared =
+      port.env === 'live' && (this.streamConnected !== undefined || port.accountRevision !== undefined)
+        ? this.patrolSnapshot(port)
+        : undefined
+    const { otherExposureUsdt, liveMarkPrice, freshDataOk, quote } =
+      await this.computeOtherSymbolExposureUsdt(
+        port,
+        pre.accountKey,
+        pre.symbol,
+        pre.side,
+        pre.avgEntryPrice || Number(pre.marketSnapshot?.markPrice || 0),
+        shared?.task,
+      )
+    if (!freshDataOk || !(liveMarkPrice > 0)) {
+      if (shared) this.accountRiskDirty = true
+      return
+    }
 
     let driftWakeSnap: TradePlanRecord | null = null
     let driftWakeMsg = ''
@@ -7369,6 +7594,18 @@ export class TradePlanManager {
     await this.withPlanLock(planId, async () => {
       const p = this.getPlan(planId)
       if (!p || TERMINAL_PLAN_STATES.has(p.status) || p.status === 'EMERGENCY_CLOSING') return
+      if (
+        shared &&
+        (this.patrol !== shared ||
+          shared.revision !== port.accountRevision ||
+          shared.account !== port.accountKey() ||
+          !quote ||
+          Date.now() - quote.quoteTs >= 10_000 ||
+          Date.now() >= shared.until)
+      ) {
+        this.accountRiskDirty = true
+        return
+      }
 
       let openQ = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
       let pendQ = Decimal.max(0, new Decimal(p.targetQty).minus(p.filledQty))
@@ -7393,7 +7630,14 @@ export class TradePlanManager {
       })
 
       if (!recheck.exceeded) {
+        if (p.marketSnapshot.protectionPending) return
         if (p.riskBreachReason || p.riskDecisionDeadlineAt > 0) {
+          // A cached exposure can flag a breach but must never release a freeze.
+          if (shared && (shared.round !== this.patrolRound || shared.reusedOrders)) {
+            this.patrolOrders = undefined
+            this.patrol = undefined
+            return
+          }
           this.clearRiskWatchdogInMemory(p)
           this.savePlan(p)
         }
@@ -7447,7 +7691,8 @@ export class TradePlanManager {
           otherSymbolExposureUsdt: otherExposureUsdt,
         })
         if (!recheck.exceeded) {
-          this.clearRiskWatchdogInMemory(p)
+          if (!p.marketSnapshot.protectionPending && !shared?.reusedOrders &&
+            (!shared || shared.round === this.patrolRound)) this.clearRiskWatchdogInMemory(p)
           this.savePlan(p)
           return
         }
@@ -7503,11 +7748,13 @@ export class TradePlanManager {
     // 2) Reconcile all active plans & evaluate passive exposure/recovery state
     const activeBefore = this.listPlans({ env: port.env, accountKey, activeOnly: true })
     for (const p of activeBefore) {
-      await this.reconcileSinglePlan(p.planId, port)
+      const checked = await this.reconcileSinglePlan(p.planId, port)
+      if (port.env === 'live' && checked !== false) this.lastLivePlanPatrolAt.set(p.planId, Date.now())
       await this.evaluatePassivePlanRisk(p.planId, port).catch(() => {})
     }
     // 3) Proactively scan exchange positions even when `activeBefore.length === 0` (`S1` + unknown manual position isolation!)
     const reclaimed = await this.scanUnownedPositionsAndReclaim(port)
+    if (port.env === 'live') this.lastLiveUnownedScanAt = Date.now()
     const finalActive = this.listPlans({ env: port.env, accountKey, activeOnly: true })
     const checkedIds = new Set<string>([
       ...activeBefore.map((p) => p.planId),
@@ -7533,9 +7780,58 @@ export class TradePlanManager {
     return { env: 'manual', checked: 0, plans: [] }
   }
 
+  private async checkDailyLoss(port: UmExecutionPort, active: TradePlanRecord[], now: number) {
+    const cfg = this.risk.config
+    const accountKey = port.accountKey()
+    // Aligned A2 (`R8-Item5`): Patrol floating + realized daily net PnL (`dailyNetPnlUsdt <= -maxDailyLossUsdt`)
+    // and immediately wake AI with a daily-deduplicated CRITICAL review notice (soft advisory on Paper, hard new-entry lock on Live)!
+    if (cfg.maxDailyLossUsdt > 0) {
+      const dayKey = utc8DayKey(now)
+      const alreadyNotified = this.store.get<boolean>(`dailyLossReviewNotified:${accountKey}:${dayKey}`, false)
+      const liveDailyIntervalMs = active.length > 0 ? 30_000 : 120_000
+      const shouldCheckDaily =
+        !alreadyNotified &&
+        (port.env === 'paper' || (now >= this.dailyRetryAt &&
+          (this.dailyDirty || this.lastLiveDailyLossCheckAt === 0 ||
+           Math.abs(now - this.lastLiveDailyLossCheckAt) >= liveDailyIntervalMs)))
+      if (shouldCheckDaily) {
+        if (port.env === 'live') this.dailyDirty = false
+        const dailySnap = await port
+          .getAccountSnapshot(undefined, {
+            includeDailyPnl: true,
+            includeOpenOrders: false,
+            urgent: true,
+          })
+          .catch(() => null)
+        if (port.env === 'live') {
+          if (dailySnap) {
+            this.lastLiveDailyLossCheckAt = now
+            this.dailyRetryAt = 0
+          } else {
+            // Keep racing events pending. Bound retries for persistent read failures.
+            this.dailyRetryAt = now + (!this.dailyRetryAt ? 2500 : 15000)
+            this.dailyDirty = true
+          }
+        }
+        if (dailySnap && this.risk.isDailyLossTriggered(dailySnap.dailyNetPnlUsdt)) {
+          const refPlan = active.find((ap) => ap.sessionId) || active[0]
+          const refSymbol = refPlan?.symbol || dailySnap.positions[0]?.symbol || 'ACCOUNT'
+          this.emitDailyLossReviewWakeupIfNeeded(
+            port.env,
+            accountKey,
+            refPlan?.sessionId || '',
+            refSymbol,
+            dailySnap.dailyNetPnlUsdt,
+          )
+        }
+      }
+    }
+  }
+
   async tick(now = Date.now()): Promise<void> {
     if (this.ticking || this.store.closed) return
     this.ticking = true
+    this.patrolRound++
     try {
       const cfg = this.risk.config
       if (cfg.aiDecisionTimeoutSec === 0) {
@@ -7564,45 +7860,30 @@ export class TradePlanManager {
         await this.drainPendingHandoffs(port).catch(() => {})
         const accountKey = port.accountKey()
         let active = this.listPlans({ env: port.env, accountKey, activeOnly: true })
-        if (!active.length) {
+        const reconciling = () => this.envReconcilePromises.has(port.env + ':' + accountKey)
+        const changed =
+          port.env === 'live' && this.changedAccount === accountKey && !reconciling()
+            ? this.dirtySymbols
+            : undefined
+        if (changed) this.dirtySymbols = new Map()
+        const checkAccount = port.env === 'live' && this.accountRiskDirty && !reconciling()
+        if (checkAccount) this.accountRiskDirty = false
+        // Start alongside daily PnL so both readers share the same position/balance requests.
+        const accountRead = checkAccount && active.length ? this.patrolSnapshot(port) : undefined
+        // A slow income endpoint must not hold up protection or exposure cancellation.
+        const daily = this.checkDailyLoss(port, active, now).catch(() => {})
+        const unknownPosition =
+          changed && [...changed.keys()].some((sym) => !active.some((plan) => plan.symbol === sym))
+        if ((!active.length || unknownPosition) && !reconciling()) {
           const shouldScanUnowned =
             port.env === 'paper' ||
+            unknownPosition ||
             this.lastLiveUnownedScanAt === 0 ||
             Math.abs(now - this.lastLiveUnownedScanAt) >= 60_000
           if (shouldScanUnowned) {
             if (port.env === 'live') this.lastLiveUnownedScanAt = now
-            await this.scanUnownedPositionsAndReclaim(port).catch(() => {})
+            await this.scanUnownedPositionsAndReclaim(port, accountRead?.task).catch(() => {})
             active = this.listPlans({ env: port.env, accountKey, activeOnly: true })
-          }
-        }
-
-        // Aligned A2 (`R8-Item5`): Patrol floating + realized daily net PnL (`dailyNetPnlUsdt <= -maxDailyLossUsdt`)
-        // and immediately wake AI with a daily-deduplicated CRITICAL review notice (soft advisory on Paper, hard new-entry lock on Live)!
-        if (cfg.maxDailyLossUsdt > 0) {
-          const dayKey = utc8DayKey(now)
-          const alreadyNotified = this.store.get<boolean>(`dailyLossReviewNotified:${accountKey}:${dayKey}`, false)
-          const liveDailyIntervalMs = active.length > 0 ? 30_000 : 120_000
-          const shouldCheckDaily =
-            !alreadyNotified &&
-            (port.env === 'paper' ||
-              this.lastLiveDailyLossCheckAt === 0 ||
-              Math.abs(now - this.lastLiveDailyLossCheckAt) >= liveDailyIntervalMs)
-          if (shouldCheckDaily) {
-            if (port.env === 'live') this.lastLiveDailyLossCheckAt = now
-            const dailySnap = await port
-              .getAccountSnapshot(undefined, { includeDailyPnl: true, includeOpenOrders: false })
-              .catch(() => null)
-            if (dailySnap && this.risk.isDailyLossTriggered(dailySnap.dailyNetPnlUsdt)) {
-              const refPlan = active.find((ap) => ap.sessionId) || active[0]
-              const refSymbol = refPlan?.symbol || dailySnap.positions[0]?.symbol || 'ACCOUNT'
-              this.emitDailyLossReviewWakeupIfNeeded(
-                port.env,
-                accountKey,
-                refPlan?.sessionId || '',
-                refSymbol,
-                dailySnap.dailyNetPnlUsdt,
-              )
-            }
           }
         }
 
@@ -7654,26 +7935,44 @@ export class TradePlanManager {
               })
             } catch {}
           } else {
+            let checked = true
             const lastPatrol = this.lastLivePlanPatrolAt.get(refreshed.planId) ?? 0
             const urgentState = refreshed.status === 'RECONCILING' || refreshed.status === 'PROTECTING'
+            let needsSync = Boolean(changed?.has(refreshed.symbol))
+            // A balance/position push alone need not re-query orders on a fully covered,
+            // unchanged position. Never suppress order events or the regular patrol.
+            if (needsSync && !changed?.get(refreshed.symbol) && accountRead &&
+              refreshed.status === 'PROTECTED' && !refreshed.closeClientId &&
+              new Decimal(refreshed.filledQty).gte(refreshed.targetQty)) {
+              const snap = await accountRead.task
+              const held = snap?.positions.find((x) => x.symbol === refreshed.symbol && x.side === refreshed.side)
+              const open = new Decimal(refreshed.filledQty).minus(refreshed.closedQty)
+              if (held && this.patrol === accountRead && accountRead.revision === port.accountRevision &&
+                open.eq(held.qty) && open.eq(refreshed.slCoveredQty) && refreshed.slOrderId) needsSync = false
+            }
             const livePatrolDue =
-              port.env === 'paper' || urgentState || lastPatrol === 0 || Math.abs(now - lastPatrol) >= 30_000
+              port.env === 'paper' ||
+              urgentState ||
+              (!reconciling() &&
+                (needsSync || lastPatrol === 0 || Math.abs(now - lastPatrol) >= 30_000))
             if (
               livePatrolDue &&
               (urgentState ||
+                needsSync ||
                 (refreshed.status === 'PROTECTED' && now - refreshed.updatedAt >= 15_000) ||
                 (refreshed.status === 'ENTRY_WORKING' && now - refreshed.updatedAt >= 15_000))
             ) {
-              await this.reconcileSinglePlan(refreshed.planId, port).catch(() => {})
+              checked = (await this.reconcileSinglePlan(refreshed.planId, port).catch(() => false)) !== false
             }
-            if (livePatrolDue || Boolean(refreshed.riskBreachReason)) {
-              if (port.env === 'live' && livePatrolDue) {
+            if (livePatrolDue || checkAccount || refreshed.riskBreachReason) {
+              if (port.env === 'live' && livePatrolDue && checked) {
                 this.lastLivePlanPatrolAt.set(refreshed.planId, now)
               }
               await this.evaluatePassivePlanRisk(refreshed.planId, port).catch(() => {})
             }
           }
         }
+        await daily
       }
     } finally {
       this.ticking = false

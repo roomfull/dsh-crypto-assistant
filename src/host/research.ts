@@ -1,3 +1,4 @@
+import { requestLimits } from '../shared/requestLimits'
 import { Worker } from 'node:worker_threads'
 import { randomUUID } from 'node:crypto'
 import { dataDir, type Store } from './store'
@@ -53,6 +54,7 @@ export function researchSchema(key: string, params: string) {
           }
   }
   if (properties.market) properties.market.enum = ['um', 'spot']
+  if (properties.quote) properties.quote.enum = ['USDT', 'USDC', 'all']
   const required =
     key === 'research_job' ? ['id'] : ['market_smc', 'strategy_backtest'].includes(key) ? ['symbol'] : []
   return { type: 'object', properties, required, additionalProperties: false }
@@ -65,6 +67,7 @@ type Task = {
   progress?: Dict
   result?: any
   error?: string
+  resumeAt?: number
   worker?: Worker
   resolve?: (value: any) => void
   reject?: (err: Error) => void
@@ -109,6 +112,8 @@ export class Research {
   private queue: Task[] = []
   private running = new Set<Task>()
   private stopped = false
+  private wake?: NodeJS.Timeout
+  private nextResume = 0
   private timer: NodeJS.Timeout
   private directoryBusy = false
   private inFlightQuick = 0
@@ -152,6 +157,14 @@ export class Research {
     )
     const account = hidden.includes(op) ? this.current() : ''
     if (hidden.includes(op)) requireOK(account, '请先连接 Agentic 授权')
+    // Repeated clicks during a cooldown keep the original job and its time range.
+    const waiting = this.queue.find((task) => {
+      if (!task.resumeAt || task.work.op !== op || task.work.account !== account) return false
+      const args = { ...task.work.v }
+      if (v.to == null && ['score', 'smc', 'backtest'].includes(op)) delete args.to
+      return JSON.stringify(args) === JSON.stringify(v)
+    })
+    if (waiting) return waiting
     if (['score', 'smc', 'backtest'].includes(op)) v = { ...v, to: v.to ?? Date.now() }
     const work = {
       id: randomUUID(),
@@ -196,7 +209,11 @@ export class Research {
     }
     this.inFlightQuick++
     try {
-      const result = await runWork(work)
+      const limits = requestLimits(this.store)
+      const result = await runWork(work, undefined, {
+        before: (url) => limits.before(url, 'research'),
+        limited: (url, limit) => limits.limited(url, limit),
+      })
       if (this.stopped || (hidden.includes(op) && this.current() !== account))
         throw Error('任务已停止或授权已切换')
       if (op === 'ingest' && result && !this.directoryBusy && !this.active('capture'))
@@ -210,6 +227,8 @@ export class Research {
   }
   private pump() {
     if (this.stopped) return
+    clearTimeout(this.wake)
+    let wakeAt = Infinity
     const priority = (t: Task) => (t.short ? 3 : t.work.op === 'capture' ? 0 : 1)
     for (const t of [...this.queue].sort((a, b) => priority(b) - priority(a))) {
       const op = t.work.op
@@ -220,6 +239,15 @@ export class Research {
           : active.filter((x) => !x.short).length >= 2 || active.some((x) => x.work.op === op)
       )
         continue
+      if (t.resumeAt) {
+        const due = Math.max(t.resumeAt, this.nextResume)
+        if (due > Date.now()) {
+          wakeAt = Math.min(wakeAt, due)
+          continue
+        }
+        this.nextResume = Date.now() + 1000
+        t.resumeAt = undefined
+      }
       this.queue.splice(this.queue.indexOf(t), 1)
       if (t.private && this.current() !== t.work.account) {
         t.reject?.(Error('授权已切换'))
@@ -233,7 +261,32 @@ export class Research {
           workerData: t.work,
         }))
         worker.on('message', (m) => {
-          if (!this.running.has(t)) return
+          if (!this.running.has(t) || t.worker !== worker) return
+          const limits = requestLimits(this.store)
+          if (m.permit) {
+            try {
+              limits.before(m.permit, 'research')
+              worker.postMessage({})
+            } catch (e: any) {
+              worker.postMessage({ blocked: { status: e.status, until: e.until } })
+            }
+            return
+          }
+          if (m.limit) {
+            limits.limited(m.url, m.limit)
+            return
+          }
+          if (m.until && !t.short && !this.stopped) {
+            this.running.delete(t)
+            t.worker = undefined
+            t.state = 'queued'
+            t.updated = Date.now()
+            t.resumeAt = m.until
+            t.progress = { label: m.error }
+            this.queue.push(t)
+            this.pump()
+            return
+          }
           if (m.progress) {
             t.progress = m.progress
             t.updated = Date.now()
@@ -241,14 +294,21 @@ export class Research {
           }
           this.finish(t, m.error, m.result)
         })
-        worker.on('error', (err) => this.finish(t, String(err)))
+        worker.on('error', (err) => {
+          if (t.worker === worker) this.finish(t, String(err))
+        })
         worker.on('exit', () => {
-          if (this.running.has(t)) this.finish(t, '工作线程意外退出')
+          if (t.worker === worker && this.running.has(t)) this.finish(t, '工作线程意外退出')
         })
       } catch (e) {
         this.finish(t, String(e))
       }
     }
+    if (Number.isFinite(wakeAt))
+      this.wake = setTimeout(
+        () => this.pump(),
+        Math.min(2_147_483_647, Math.max(1, wakeAt - Date.now())),
+      ).unref()
   }
   private finish(t: Task, error?: string, result?: any) {
     if (!this.running.delete(t)) return
@@ -427,6 +487,7 @@ export class Research {
   async close() {
     this.stopped = true
     clearInterval(this.timer)
+    clearTimeout(this.wake)
     for (const t of [...this.running, ...this.queue]) this.stop(t)
     await Promise.allSettled(this.shutdowns)
   }

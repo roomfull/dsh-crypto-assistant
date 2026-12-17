@@ -49,6 +49,7 @@ export class SmartCloseEngine {
   constructor(
     private api: Gateway,
     private db: Store,
+    private umMode?: () => Promise<boolean>,
   ) {
     for (const task of db.get<Task[]>('smartTasks', [])) {
       if (task.active) {
@@ -287,7 +288,7 @@ export class SmartCloseEngine {
     )
   }
   private async remaining(t: Task) {
-    const p = await positions(this.api, t.venue, t.symbol, t.live?.clientId)
+    const p = await positions(this.api, t.venue, t.symbol, t.live?.clientId, undefined, this.umMode)
     check(p.hedge === t.hedge, '持仓模式变化')
     const row = p.held[t.side]
     if (!row || number(row.qty, true).isZero()) {

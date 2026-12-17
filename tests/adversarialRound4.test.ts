@@ -2018,6 +2018,7 @@ test('[R4-V-Misc] 平仓多笔分拆手续费+回执前抢先手续费+trades.js
       action: 'create',
       kind: 'price',
       symbol: 'BTCUSDT',
+      onBarClose: true, // this fixture explicitly stalls the chart read
       prompt: 'Delete mid-tick test',
       spec: { rule: 'above', threshold: 99000 },
     },

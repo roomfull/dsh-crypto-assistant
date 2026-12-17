@@ -1,3 +1,4 @@
+import { detectLimit } from '../shared/requestLimits'
 import { Decimal as D } from 'decimal.js'
 import { type Dict } from '../shared/model'
 import { bookTool, positionTool, truthy, type Venue, venueFor } from '../shared/orders'
@@ -94,10 +95,13 @@ export async function positions(
   symbol: string,
   exclude?: string,
   timeoutMs?: number,
+  umMode?: () => Promise<boolean>,
 ): Promise<Dict> {
   check(v !== 'spot', '请选择合约市场')
   const [mode, p, orders] = await Promise.all([
-    api.read(v + '.getCurrentPositionMode', {}, timeoutMs),
+    v === 'futures_usds' && umMode
+      ? umMode().then((dualSidePosition) => ({ dualSidePosition }))
+      : api.read(v + '.getCurrentPositionMode', {}, timeoutMs),
     api.read(positionTool(v), v === 'futures_coin' ? {} : { symbol }, timeoutMs),
     api.read(v + '.currentAllOpenOrders', { symbol }, timeoutMs).catch(() => []),
   ])
@@ -267,13 +271,46 @@ export function displayRules(v: Venue, symbol: string, s: Dict, f: Dict) {
   }
 }
 
-export async function snapshot(api: Gateway, v: Venue, symbol: string): Promise<Dict> {
+export type SnapshotOverrides = {
+  rules?: () => Promise<{ s: Dict; f: Dict } | undefined>
+  book?: () => Promise<Dict | undefined>
+  spotAccount?: () => Promise<Dict>
+}
+
+export async function snapshot(
+  api: Gateway,
+  v: Venue,
+  symbol: string,
+  overrides?: SnapshotOverrides,
+): Promise<Dict> {
   const account = api.account
   const um = v === 'futures_usds'
+  const publicFailure = (e: unknown) => {
+    if ((e as any)?.localLimit || detectLimit(e)) throw e
+    return undefined
+  }
+  const resolveRules = async () => {
+    if (overrides?.rules) {
+      const pub = await overrides.rules().catch(publicFailure)
+      if (pub?.s && pub?.f) return pub
+    }
+    return marketInfo(api, v, symbol)
+  }
+  const resolveBook = async () => {
+    if (overrides?.book) {
+      const pubBook = await overrides.book().catch(publicFailure)
+      if (pubBook?.askPrice || pubBook?.bidPrice) return { symbol, ...pubBook }
+    }
+    return api.read(bookTool(v), { symbol }).catch(() => undefined)
+  }
   const [{ s, f }, book, info, config, funds, multi] = await Promise.all([
-    marketInfo(api, v, symbol),
-    api.read(bookTool(v), { symbol }).catch(() => undefined),
-    v === 'spot' ? api.read('spot.getAccount', { omitZeroBalances: true }) : positions(api, v, symbol),
+    resolveRules(),
+    resolveBook(),
+    v === 'spot'
+      ? overrides?.spotAccount
+        ? overrides.spotAccount()
+        : api.read('spot.getAccount', { omitZeroBalances: true })
+      : positions(api, v, symbol),
     um ? contractConfig(api, v, symbol).catch(() => undefined) : undefined,
     v === 'spot' ? [] : accountRows(api, v === 'futures_coin' ? 'cm' : 'um', 'balances').catch(() => []),
     um ? api.read(v + '.getCurrentMultiAssetsMode').catch(() => undefined) : undefined,
@@ -293,6 +330,7 @@ export async function snapshot(api: Gateway, v: Venue, symbol: string): Promise<
   const balances = rows(info, ['balances'])
   return {
     ...out,
+    ...(info?.staleAccountNotice ? { staleAccountNotice: String(info.staleAccountNotice) } : {}),
     freeBase: balances.find((x) => x.asset === s.baseAsset)?.free ?? '0',
     freeQuote: balances.find((x) => x.asset === s.quoteAsset)?.free ?? '0',
     quoteStep: new D(10).pow(-(s.quoteAssetPrecision ?? s.quotePrecision ?? 8)).toFixed(),

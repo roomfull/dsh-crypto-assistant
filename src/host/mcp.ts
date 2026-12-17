@@ -1,3 +1,4 @@
+import { detectLimit, type RequestLimits } from '../shared/requestLimits'
 import { diagnostic, toolTimeout, transportError } from './diagnostic'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
@@ -184,6 +185,15 @@ type Grant = {
   account: string
 }
 
+export type RateLimitBucket = 'spot' | 'futures_usds' | 'futures_coin'
+
+export function rateLimitBucketFor(toolOrVenue?: string): RateLimitBucket {
+  const k = String(toolOrVenue || '').trim()
+  if (k === 'um' || k === 'futures_usds' || k.startsWith('futures_usds.')) return 'futures_usds'
+  if (k === 'cm' || k === 'futures_coin' || k.startsWith('futures_coin.')) return 'futures_coin'
+  return 'spot'
+}
+
 export class BinanceMcp {
   account = ''
   private grant?: Grant
@@ -204,52 +214,98 @@ export class BinanceMcp {
   readonly interactions = new Map<string, { view: Dict; finish: (r: ElicitResult) => void }>()
   onFailure?: (record: Dict) => void
   readonly recent = new Map<string, Dict>()
-  private rateLimitedUntil = 0
-  private rateLimitReason = ''
+  private rateLimits = new Map<RateLimitBucket, { until: number; reason: string }>()
 
-  isRateLimited(now = Date.now()): boolean {
-    return now < this.rateLimitedUntil
+  get rateLimitedUntil(): number {
+    let max = 0
+    for (const e of this.rateLimits.values()) if (e.until > max) max = e.until
+    return max
   }
 
-  rateLimitInfo(now = Date.now()) {
-    const active = now < this.rateLimitedUntil
-    return {
-      active,
-      until: active ? this.rateLimitedUntil : 0,
-      remainingMs: active ? Math.max(0, this.rateLimitedUntil - now) : 0,
-      reason: active ? this.rateLimitReason : '',
+  set rateLimitedUntil(v: number) {
+    if (!(v > 0)) {
+      this.rateLimits.clear()
+      return
+    }
+    for (const [k, e] of this.rateLimits) {
+      this.rateLimits.set(k, { ...e, until: v })
     }
   }
 
-  private noteRateLimitFromDiagnostic(info: Dict, now = Date.now()) {
-    const raw = String(info.rawError ?? info.reason ?? '')
-    const is1003 =
-      String(info.code ?? '') === '-1003' ||
-      String(info.businessCode ?? '') === '-1003' ||
-      /"code"\s*:\s*-1003|Way too many requests|Too many requests/i.test(raw)
-    if (!is1003) return
-    const banMatch = /banned until\s+(\d{10,16})/i.exec(raw)
-    let targetUntil = now + 45_000
-    if (banMatch) {
-      const parsed = Number(banMatch[1])
-      if (Number.isFinite(parsed) && parsed > now) {
-        targetUntil = parsed + 2_000
+  private activeRateLimitEntry(now = Date.now(), toolOrVenue?: string): { bucket: RateLimitBucket; until: number; reason: string } | null {
+    if (toolOrVenue) {
+      const bucket = rateLimitBucketFor(toolOrVenue)
+      const entry = this.rateLimits.get(bucket)
+      return entry && now < entry.until ? { bucket, ...entry } : null
+    }
+    let latest: { bucket: RateLimitBucket; until: number; reason: string } | null = null
+    for (const [bucket, entry] of this.rateLimits) {
+      if (now < entry.until && (!latest || entry.until > latest.until)) {
+        latest = { bucket, ...entry }
       }
     }
-    if (targetUntil > this.rateLimitedUntil) {
-      this.rateLimitedUntil = targetUntil
-    }
-    this.rateLimitReason = sanitizeMessage(String(info.reason || '请求受限 · -1003'))
+    return latest
   }
 
-  private assertReadNotRateLimited(now = Date.now()) {
-    if (now >= this.rateLimitedUntil) return
-    const recoverStr = new Date(this.rateLimitedUntil).toLocaleTimeString('zh-CN', { hour12: false })
-    throw new ExchangeError(
-      '-1003',
-      `币安 MCP 限流保护冷却中（预计 ${recoverStr} 恢复），已自动暂停只读轮询以防延长封禁`,
-      false,
-      this.rateLimitReason,
+  isRateLimited(now = Date.now(), toolOrVenue?: string): boolean {
+    return this.activeRateLimitEntry(now, toolOrVenue) !== null
+  }
+
+  rateLimitInfo(now = Date.now(), toolOrVenue?: string) {
+    const entry = this.activeRateLimitEntry(now, toolOrVenue)
+    return {
+      active: entry !== null,
+      bucket: entry?.bucket ?? '',
+      until: entry ? entry.until : 0,
+      remainingMs: entry ? Math.max(0, entry.until - now) : 0,
+      reason: entry ? entry.reason : '',
+    }
+  }
+
+  private limits?: RequestLimits
+  useLimits(limits: RequestLimits) {
+    this.limits = limits
+    for (const bucket of ['spot', 'futures_usds', 'futures_coin'] as const) {
+      const limit = limits.active('mcp:' + bucket)
+      if (limit)
+        this.rateLimits.set(bucket, {
+          until: limit.until,
+          reason: limit.status === 418 ? '币安 IP 封禁' : '币安 MCP 请求受限',
+        })
+    }
+  }
+  private noteRateLimitFromDiagnostic(info: Dict, now = Date.now(), toolOrVenue?: string) {
+    const limit = detectLimit(info, 45_000, now)
+    if (!limit) return
+    const bucket = rateLimitBucketFor(toolOrVenue)
+    this.limits?.block('mcp:' + bucket, limit)
+    if ((this.rateLimits.get(bucket)?.until ?? 0) >= limit.until) return
+    const label = bucket === 'futures_usds' ? 'U本位合约' : bucket === 'futures_coin' ? '币本位合约' : '现货'
+    this.rateLimits.set(bucket, {
+      until: limit.until,
+      reason:
+        label +
+        (limit.status === 418
+          ? ' MCP IP 封禁 (418)'
+          : ' MCP 请求权重受限 (' + (limit.code ?? limit.status) + ')'),
+    })
+  }
+
+  private assertReadNotRateLimited(now = Date.now(), toolOrVenue?: string) {
+    const entry = this.activeRateLimitEntry(now, toolOrVenue)
+    if (!entry) return
+    this.limits?.count('blocked')
+    const recoverStr = new Date(entry.until).toLocaleTimeString('zh-CN', { hour12: false })
+    const bucketLabel =
+      entry.bucket === 'futures_usds' ? 'U本位合约' : entry.bucket === 'futures_coin' ? '币本位合约' : '现货'
+    throw Object.assign(
+      new ExchangeError(
+        '-1003',
+        `币安${bucketLabel} MCP 限流保护冷却中（预计 ${recoverStr} 恢复），已暂停该通道只读轮询`,
+        false,
+        entry.reason,
+      ),
+      { localLimit: true },
     )
   }
 
@@ -709,7 +765,18 @@ export class BinanceMcp {
       if (epoch !== this.generation) throw Error()
       const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
         requestInit: { headers: { Authorization: 'Bearer ' + grant.access_token } },
-        fetch: this.request,
+        // The SDK normally discards Retry-After when converting non-2xx replies.
+        fetch: async (url, init) => {
+          const res = await this.request(url, init)
+          if (res.status === 429 || res.status === 418) {
+            const body = await res.text().catch(() => '')
+            throw Object.assign(Error('HTTP ' + res.status + ' ' + body), {
+              status: res.status,
+              headers: res.headers,
+            })
+          }
+          return res
+        },
       })
       await client.connect(transport, { timeout: 16000 })
       const directory = await this.load(client)
@@ -770,7 +837,7 @@ export class BinanceMcp {
     this.recent.clear()
   }
   async read(name: string, args: Dict = {}, timeoutMs?: number) {
-    this.assertReadNotRateLimited()
+    this.assertReadNotRateLimited(Date.now(), name)
     if (!this.ready && this.grant) await this.ensureAuthorization()
     const entry = this.catalog.get(name)
     if (entry.internal) throw Error('未开放此工具')
@@ -779,7 +846,7 @@ export class BinanceMcp {
   }
   // Private stream lifecycle is not exposed through the native-tool gateway.
   async userStream(keep = false): Promise<string> {
-    this.assertReadNotRateLimited()
+    this.assertReadNotRateLimited(Date.now(), 'futures_usds')
     const name = keep ? 'futures_usds.keepaliveUserDataStream' : 'futures_usds.startUserDataStream'
     const client = this.conn,
       epoch = this.generation
@@ -791,6 +858,7 @@ export class BinanceMcp {
       : { name, arguments: args }
     const release = this.hold(client)
     try {
+      this.limits?.count('futures_usds', name)
       const reply = await client.callTool(request, undefined, { timeout: 15000 })
       if (epoch !== this.generation || !this.ready) throw Error('授权已变更')
       const key = decode(reply)?.listenKey
@@ -799,7 +867,11 @@ export class BinanceMcp {
       return key
     } catch (e) {
       const info = diagnostic(e, [this.grant?.access_token, this.grant?.refresh_token])
-      this.noteRateLimitFromDiagnostic(info)
+      this.noteRateLimitFromDiagnostic(
+        { ...info, headers: (e as any)?.headers ?? (e as any)?.response?.headers },
+        Date.now(),
+        name,
+      )
       throw transportError({ ...info, reason: '账户推送不可用 · ' + info.reason })
     } finally {
       release()
@@ -826,6 +898,7 @@ export class BinanceMcp {
     if (!client || !this.grant || this.grant.until <= Date.now() || (!cleanup && !this.ready))
       throw Error('请先恢复有效的 MCP 授权')
     const t = this.catalog.get(name)
+    if (readOnlyCall || t.readOnly) this.assertReadNotRateLimited(Date.now(), name)
     if (t.internal) throw Error('未开放此工具')
     if (cleanup && (this.pending || binding?.account !== this.account))
       throw Error('授权或连接变更，请重新核对')
@@ -841,11 +914,19 @@ export class BinanceMcp {
       throw new SubmissionExpired('已超过提交时限，未发送委托')
     const release = this.hold(client)
     const timeout = binding?.timeoutMs ?? toolTimeout(name)
+    let headers: Headers | Record<string, string> | undefined
+    let httpStatus: string | undefined
+    const send = () => {
+      this.limits?.count(rateLimitBucketFor(name), name)
+      return client.callTool(request, undefined, { timeout })
+    }
     try {
       let raw
       try {
-        raw = await client.callTool(request, undefined, { timeout })
+        raw = await send()
       } catch (e: any) {
+        headers = e?.headers ?? e?.response?.headers
+        httpStatus = e?.status ?? e?.statusCode ?? e?.response?.status
         if (e?.code === -32042 && e?.data?.elicitations?.length) {
           if (binding?.autonomous) {
             for (const challenge of e.data.elicitations) {
@@ -867,7 +948,8 @@ export class BinanceMcp {
             }
           }
           if (accepted && (readOnlyCall || t.readOnly)) {
-            raw = await client.callTool(request, undefined, { timeout })
+            this.assertReadNotRateLimited(Date.now(), name)
+            raw = await send()
           } else {
             const err = transportError({
               ...diagnostic(e, known),
@@ -903,11 +985,27 @@ export class BinanceMcp {
           this.onAccountUID?.(this.account, result.uid)
         } catch {}
       }
+      if (
+        timeout === 12_000 &&
+        Date.now() - ts >= 6000 &&
+        Date.now() - ts <= 12_000 &&
+        /^futures_usds\.(futuresAccountBalanceV3|positionInformationV3|currentAll(?:Algo)?OpenOrders|getCurrent(?:Position|MultiAssets)Mode)$/.test(
+          name,
+        )
+      )
+        this.limits?.count('slowAccount')
       this.recent.set(name, { ts, ms: Date.now() - ts, status: '返回成功' })
       return result
     } catch (e) {
       const diag = diagnostic(e, known)
-      this.noteRateLimitFromDiagnostic(diag, ts)
+      if (!(e as any)?.localLimit)
+        this.noteRateLimitFromDiagnostic(
+          { ...diag, headers, httpStatus: httpStatus ?? diag.httpStatus },
+          Date.now(),
+          name,
+        )
+      if (readOnlyCall && /请求超时|timeout|timed out/i.test(diag.reason + ' ' + diag.rawError))
+        this.limits?.count('timeout')
       try {
         this.onFailure?.({ ts, ms: Date.now() - ts, name, ...diag })
       } catch {}
@@ -934,8 +1032,6 @@ export class BinanceMcp {
     this.staged = undefined
     this.renewalError = ''
     this.retryAfter = 0
-    this.rateLimitedUntil = 0
-    this.rateLimitReason = ''
     for (const c of this.inFlight.keys()) void c.close().catch(() => {})
     this.account = ''
     this.resetCatalog()

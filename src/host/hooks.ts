@@ -8,6 +8,7 @@ import type { UmExecutionPort, UmOrderEvent } from './autoGateway'
 import type { WorkspaceMirror } from './workspaceMirror'
 import {
   analyzeCapitalDeps,
+  hookQuoteNeeds,
   evaluateHookExpr,
   exprNeedsCapitalData,
   exprNeedsHigherBars,
@@ -17,7 +18,7 @@ import {
 } from './hookDsl'
 import type { Funding, Metric } from '../research/engine'
 import { check } from './rules'
-import { period, type Dict } from '../shared/model'
+import { period, periods, type Dict } from '../shared/model'
 
 export type HookPriority = 'CRITICAL' | 'TRADE' | 'SIGNAL' | 'RESEARCH'
 export type HookKind = 'order' | 'price' | 'indicator' | 'dsl'
@@ -382,11 +383,13 @@ export class HookEngine {
     prevQuotePrice?: number | null,
     exprForHigher?: HookExpr | null,
     evalNow = Date.now(),
+    onClose = false,
   ): Promise<{
     evalInput: HookEvalInput
     latestClosedBarTime: number
     latestClosedBarEnd: number
   }> {
+    const needs = exprForHigher ? hookQuoteNeeds(exprForHigher) : { book: true, bars: true, price: true }
     let quote: HookEvalInput['quote'] = {
       lastPrice: 0,
       markPrice: 0,
@@ -417,11 +420,19 @@ export class HookEngine {
         // Live Hook evaluation uses zero-MCP direct public market streams so active monitoring never burns MCP rate-limit weight.
         await this.feeds.start('um').catch(() => {})
         const sym = symbol.trim().toUpperCase()
-        const bookTick = await this.feeds
-          .get('https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=' + encodeURIComponent(sym), 1500, true)
-          .catch(() => null)
         const feedItem = this.feeds.item('um', sym)
         const markItem = this.feeds.currentMark(sym)
+        const needBook = needs.book || (needs.price && !(markItem?.markPrice || feedItem?.price))
+        const bookTick = needBook
+          ? (this.feeds.peekTapeBook?.('um', sym) ??
+            (await this.feeds
+              .get(
+                'https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=' + encodeURIComponent(sym),
+                1500,
+                true,
+              )
+              .catch(() => null)))
+          : null
         const markPrice = Number(markItem?.markPrice ?? feedItem?.price ?? bookTick?.bidPrice ?? 0)
         const lastPrice = Number(feedItem?.price ?? markPrice)
         const realBid = Number(bookTick?.bidPrice ?? 0)
@@ -458,7 +469,10 @@ export class HookEngine {
     let metrics: Metric[] | undefined = undefined
     let funding: Funding[] | undefined = undefined
     try {
-      const chart = await this.feeds.chart({ market: 'um', symbol, interval, stream: true })
+      const chart =
+        needs.bars || onClose
+          ? await this.feeds.chart({ market: 'um', symbol, interval, stream: true })
+          : { bars: [] }
       const now = evalNow
       closedBars = (chart.bars || []).filter((b) => b.end < now && !b.forming)
       const higherIv = exprForHigher ? exprNeedsHigherBars(exprForHigher, interval) : null
@@ -637,7 +651,16 @@ export class HookEngine {
         : (v.spec && typeof v.spec === 'object' ? (v.spec as Dict) : v)
       const expr = this.specToExpr(kind, spec)!
       const { env, accountKey } = this.currentEnvContext()
-      const { evalInput, latestClosedBarTime } = await this.buildEvalInput(env, accountKey, sym, iv, null, expr)
+      const { evalInput, latestClosedBarTime } = await this.buildEvalInput(
+        env,
+        accountKey,
+        sym,
+        iv,
+        null,
+        expr,
+        Date.now(),
+        kind === 'price' ? Boolean(v.onBarClose) : v.onBarClose !== false,
+      )
       const res = evaluateHookExpr(expr, evalInput)
       return {
         valid: true,
@@ -669,7 +692,16 @@ export class HookEngine {
 
       if (kind !== 'order') {
         const expr = this.specToExpr(kind, spec)!
-        const { evalInput, latestClosedBarTime } = await this.buildEvalInput(env, accountKey, sym, iv, null, expr)
+        const { evalInput, latestClosedBarTime } = await this.buildEvalInput(
+          env,
+          accountKey,
+          sym,
+          iv,
+          null,
+          expr,
+          Date.now(),
+          kind === 'price' ? Boolean(v.onBarClose) : v.onBarClose !== false,
+        )
         const evaluated = evaluateHookExpr(expr, evalInput)
         dryRunResult = { matchedNow: evaluated.hit, details: evaluated.details, quote: evalInput.quote }
         initialBarTime = v.onBarClose !== false && kind !== 'price' ? latestClosedBarTime : 0
@@ -826,7 +858,16 @@ export class HookEngine {
     return active.length
   }
 
-  async pollActiveOrderHooks(): Promise<void> {
+  private orderPoll?: Promise<void>
+  pollActiveOrderHooks(): Promise<void> {
+    if (!this.orderPoll)
+      this.orderPoll = this.pollOrders().finally(() => {
+        this.orderPoll = undefined
+      })
+    return this.orderPoll
+  }
+  private async pollOrders(): Promise<void> {
+    const seen = new Set<string>()
     if (this.risk.config.mode === 'manual') return
     const { env, accountKey } = this.currentEnvContext()
     let port: UmExecutionPort
@@ -856,7 +897,16 @@ export class HookEngine {
         })
       }
       for (const t of targets) {
+        const prefix = [env, accountKey, t.symbol, Boolean(t.isAlgo)].join(':')
+        const ids = [
+          t.orderId && prefix + ':id:' + t.orderId,
+          t.clientOrderId && prefix + ':client:' + t.clientOrderId,
+        ]
+        if (ids.some((id) => id && seen.has(id))) continue
+        for (const id of ids) if (id) seen.add(id)
         const ord = await port.queryOrder(t).catch(() => null)
+        if (ord?.clientOrderId) seen.add(prefix + ':client:' + ord.clientOrderId)
+        if (ord?.orderId) seen.add(prefix + ':id:' + ord.orderId)
         if (!ord || ord.status === 'NEW') continue
         this.handleOrderEvent({
           env,
@@ -1283,6 +1333,14 @@ export class HookEngine {
           if (!h.once && h.lastTriggeredAt > 0 && now - h.lastTriggeredAt < h.cooldownSec * 1000) continue
 
           try {
+            // lastBarTime is the OPEN timestamp of the last evaluated closed candle.
+            // Pending capital data leaves it unchanged, so 90s catch-up remains eligible.
+            if (
+              h.onBarClose &&
+              h.lastBarTime &&
+              now < (h.lastBarTime + 2 * periods[period(h.interval)]) * 1000
+            )
+              continue
             const expr = this.specToExpr(h.kind, h.spec)
             if (!expr) continue
             const { evalInput, latestClosedBarTime, latestClosedBarEnd } = await this.buildEvalInput(
@@ -1293,6 +1351,7 @@ export class HookEngine {
               h.lastQuotePrice,
               expr,
               now,
+              h.onBarClose,
             )
             // Section V #7: Re-fetch hook after async network I/O so a removed/paused hook is NEVER resurrected!
             const latest = this.getHook(h.id)

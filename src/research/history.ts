@@ -1,3 +1,10 @@
+import {
+  detectLimit,
+  limitedError,
+  RequestLimits,
+  responseFailure,
+  type PublicAccess,
+} from '../shared/requestLimits'
 import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { mkdirSync, statSync, existsSync, copyFileSync, constants, realpathSync } from 'node:fs'
@@ -216,6 +223,7 @@ export class History {
     private watch: string[],
     private notify: Notice = () => {},
     private fetcher: typeof fetch = fetch,
+    private access: PublicAccess = new RequestLimits(),
   ) {
     validateSettings(cfg)
     mkdirSync(cfg.dir, { recursive: true })
@@ -337,10 +345,16 @@ export class History {
     let last: unknown
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
+        await this.access.before(url)
         const res = await this.fetcher(url, { signal: AbortSignal.timeout(18000) })
-        if (!res.ok) throw Object.assign(Error('行情源 HTTP ' + res.status), { status: res.status })
+        if (!res.ok) throw await responseFailure(res)
         return res
       } catch (e: any) {
+        const limit = detectLimit(e)
+        if (limit) {
+          this.access.limited(url, limit)
+          throw limitedError(limit)
+        }
         if (e.status && e.status < 500) throw e
         last = e
         await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 350))
@@ -348,15 +362,26 @@ export class History {
     }
     throw last
   }
+  private async json(url: string) {
+    const data = await (await this.request(url)).json()
+    if (data?.code != null) {
+      const limit = detectLimit(data)
+      if (limit) {
+        this.access.limited(url, limit)
+        throw limitedError(limit)
+      }
+    }
+    return data
+  }
   async pairs(m: 'um' | 'spot', quote: string) {
     const root = m === 'um' ? 'https://fapi.binance.com/fapi/v1' : 'https://data-api.binance.vision/api/v3'
-    const r = (await (await this.request(root + '/exchangeInfo')).json()) as Dict
+    const r = (await this.json(root + '/exchangeInfo')) as Dict
     return (r.symbols as Dict[])
       .filter(
         (x) =>
           (x.status ?? x.contractStatus) === 'TRADING' &&
           (m === 'spot' || x.contractType === 'PERPETUAL') &&
-          (quote === 'all' || x.quoteAsset === 'USDT'),
+          (quote === 'all' || x.quoteAsset === (quote || 'USDT')),
       )
       .map((x) => symbol(x.symbol))
   }
@@ -382,7 +407,7 @@ export class History {
   private async rest(s: Source, from: number, to: number) {
     const um = s.market === 'um'
     const root = um ? 'https://fapi.binance.com/fapi/v1' : 'https://data-api.binance.vision/api/v3'
-    const limit = 500
+    const limit = s.kind === 'fundingRate' && to - from <= 200 * 3600000 ? 200 : 500
     const query = async (path: string, start: number, end: number, interval?: string) => {
       const params = new URLSearchParams({
         ...(s.kind === 'metrics' ? { period: '5m' } : {}),
@@ -392,7 +417,7 @@ export class History {
         limit: String(limit),
         ...(interval ? { interval } : {}),
       })
-      const raw = await (await this.request(path + '?' + params)).json()
+      const raw = await this.json(path + '?' + params)
       requireOK(Array.isArray(raw), '行情源未返回数组')
       return raw
     }

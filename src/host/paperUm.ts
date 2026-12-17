@@ -438,6 +438,14 @@ export class PaperUmGateway implements UmExecutionPort {
       realizedTodayUsdt,
       dailyNetPnlUsdt: realizedTodayUsdt + unrealizedPnlUsdt,
       hedgeMode: false,
+      multiAssetsMargin: true,
+      assets: {
+        USDT: {
+          asset: 'USDT',
+          walletBalance: balance,
+          availableBalance: availableUsdt,
+        },
+      },
       defaultLeverage: symFilter ? this.getSymbolLeverageSync(symFilter) : 3,
       positions,
       openOrders: openRows.filter((o) => !o.isAlgo),

@@ -1,3 +1,4 @@
+import { requestLimits } from '../shared/requestLimits'
 import { Decimal } from 'decimal.js'
 import type { Store } from './store'
 import type { Feeds } from '../market/feeds'
@@ -78,6 +79,8 @@ export type UmOrderEvent = {
 
 export type UmMarketQuote = {
   symbol: string
+  quoteAsset?: string
+  marginAsset?: string
   markPrice: number
   bidPrice: number
   askPrice: number
@@ -93,6 +96,15 @@ export type UmMarketQuote = {
   rulesVerified?: boolean
 }
 
+export type UmAssetBalance = {
+  asset: string
+  walletBalance: number
+  availableBalance: number
+  crossWalletBalance?: number
+  crossUnPnl?: number
+  marginAvailable?: boolean
+}
+
 export type UmAccountSnapshot = {
   env: 'paper' | 'live'
   accountKey: string
@@ -102,20 +114,32 @@ export type UmAccountSnapshot = {
   realizedTodayUsdt: number
   dailyNetPnlUsdt: number
   hedgeMode: boolean
+  multiAssetsMargin?: boolean
+  marginAsset?: string
+  assets?: Record<string, UmAssetBalance>
   defaultLeverage: number
   positions: UmPosition[]
   openOrders: UmOrder[]
   openAlgoOrders: UmOrder[]
 }
 
+const ACCOUNT_READ_TIMEOUT_MS = 12_000
+type SnapshotOptions = {
+  includeDailyPnl?: boolean
+  includeOpenOrders?: boolean
+  urgent?: boolean
+  requireAlgoOrders?: boolean
+}
+type ProtectionPositions = { positions: UmPosition[]; current: () => boolean }
+
 export interface UmExecutionPort {
+  readonly accountRevision?: number
+  readonly orderRevision?: number
+  getProtectionPositions?(symbol: string): Promise<ProtectionPositions>
   readonly env: 'paper' | 'live'
   accountKey(): string
   getMarketQuote(symbol: string): Promise<UmMarketQuote>
-  getAccountSnapshot(
-    symbol?: string,
-    opts?: { includeDailyPnl?: boolean; includeOpenOrders?: boolean },
-  ): Promise<UmAccountSnapshot>
+  getAccountSnapshot(symbol?: string, opts?: SnapshotOptions): Promise<UmAccountSnapshot>
   getSymbolLeverage(symbol: string): Promise<number>
   ensureLeverage(symbol: string, leverage: number): Promise<number>
   placeEntryOrder(req: {
@@ -181,6 +205,46 @@ const REALIZED_INCOME_TYPES = new Set([
   'FEE_RETURN',
 ])
 
+export const USD_STABLE_MARGIN_ASSETS = new Set(['USDT', 'USDC', 'FDUSD', 'BFUSD', 'LDUSDT'])
+export const USD_PEGGED_INCOME_ASSETS = new Set(['USDT', 'USDC', 'BNFCR', 'FDUSD', 'BFUSD', 'LDUSDT'])
+
+export function inferUmMarginAsset(symbol: string, hint?: string): string {
+  const h = String(hint || '').trim().toUpperCase()
+  if (h) return h
+  const baseSym = String(symbol || '').trim().toUpperCase().replace(/_\d+$/, '')
+  for (const q of ['USDC', 'USDT', 'FDUSD', 'BFUSD']) {
+    if (baseSym.endsWith(q) && baseSym.length > q.length) return q
+  }
+  return 'USDT'
+}
+
+export function resolveOrderCommissionUsdt(
+  commissionRaw: unknown,
+  assetRaw: unknown,
+  resolveUsdPrice?: (asset: string) => number,
+): string {
+  let amt: Decimal
+  try {
+    amt = new Decimal(
+      typeof commissionRaw === 'number' || typeof commissionRaw === 'string'
+        ? commissionRaw
+        : String(commissionRaw ?? 0),
+    )
+  } catch {
+    return '0'
+  }
+  if (!amt.isFinite() || amt.isZero()) return '0'
+  const asset = String(assetRaw || 'USDT').trim().toUpperCase()
+  if (USD_PEGGED_INCOME_ASSETS.has(asset)) return amt.toFixed()
+  if (asset === 'BNB') {
+    const px = Number(resolveUsdPrice?.('BNB') ?? 0)
+    if (Number.isFinite(px) && px > 0) {
+      return amt.mul(px).toFixed(8).replace(/\.?0+$/, '') || '0'
+    }
+  }
+  return '0'
+}
+
 /**
  * Strictly restricted U-margined Perpetual Live Gateway.
  * Fail-closed on account/order/income/book snapshot queries and queries exact target symbol leverage via symbolConfiguration.
@@ -189,10 +253,28 @@ export class LiveUmGateway implements UmExecutionPort {
   readonly env = 'live' as const
   private rulesCache = new Map<
     string,
-    { until: number; stepSize: string; tickSize: string; minQty: string; minNotional: number; rulesVerified?: boolean }
+    {
+      until: number
+      quoteAsset: string
+      marginAsset: string
+      stepSize: string
+      tickSize: string
+      minQty: string
+      minNotional: number
+      rulesVerified?: boolean
+    }
   >()
+  private incomeFlight?: { key: string; task: Promise<number> }
   private incomeCache: { key: string; until: number; value: number } | null = null
   private posModeCache: { uid: string; hedgeMode: boolean; until: number } | null = null
+  private multiAssetCache: { uid: string; multiAssetsMargin: boolean; until: number } | null = null
+  private lastKnownMultiAssets = new Map<string, boolean>()
+  accountRevision = 0
+  orderRevision = 0
+  // Only in-flight single-symbol checks. Never reuse a completed position for a new check.
+  private protectionChecks = new Map<string, { task?: Promise<ProtectionPositions> }>()
+  private modeRevision = 0
+  private reads = new Map<string, { task: Promise<any>; timeout: number; mode: boolean }>()
   private snapshotInFlight = new Map<string, Promise<UmAccountSnapshot>>()
 
   constructor(
@@ -202,21 +284,138 @@ export class LiveUmGateway implements UmExecutionPort {
     private readonly risk: RiskGuard,
   ) {}
 
-  invalidateIncomeCache() {
+  invalidateAccount(symbols?: string[], ordersChanged = true) {
+    if (ordersChanged) this.orderRevision++
+    if (symbols?.length) {
+      for (const symbol of symbols) this.protectionChecks.delete(symbol)
+    } else this.protectionChecks.clear()
+    this.accountRevision++
+    this.snapshotInFlight.clear()
+    for (const [key, read] of this.reads) if (!read.mode) this.reads.delete(key)
+  }
+
+  invalidateIncomeCache(symbols?: string[], ordersChanged = true) {
+    this.invalidateAccount(symbols, ordersChanged)
     this.incomeCache = null
+    this.incomeFlight = undefined
   }
 
   invalidateCaches() {
-    this.incomeCache = null
+    this.invalidateIncomeCache()
+    this.modeRevision++
+    this.reads.clear()
     this.posModeCache = null
+    this.multiAssetCache = null
   }
 
-  private async getCachedHedgeMode(uid: string): Promise<boolean> {
+  setCachedMultiAssetsMode(uid: string, multiAssetsMargin: boolean) {
+    if (!uid) return
+    this.lastKnownMultiAssets.set(uid, multiAssetsMargin)
+    this.multiAssetCache = { uid, multiAssetsMargin, until: Date.now() + 300_000 }
+  }
+
+  private isKnownMultiAssetsMode(uid: string, now = Date.now()): boolean {
+    if (this.multiAssetCache && this.multiAssetCache.uid === uid && this.multiAssetCache.until > now) {
+      return this.multiAssetCache.multiAssetsMargin
+    }
+    return this.lastKnownMultiAssets.get(uid) === true
+  }
+
+  // Only coalesce identical pending reads. A caller with a shorter deadline
+  // can stop waiting without aborting a shared request or starting a second one.
+  private readAccount(uid: string, name: string, args: Dict, timeout: number) {
+    const prefix = uid + ':' + name + ':' + (args.symbol ?? '') + ':'
+    const key = prefix + timeout
+    // A longer caller must not inherit a shorter request's remaining deadline.
+    const existing =
+      this.reads.get(key) ??
+      (timeout < ACCOUNT_READ_TIMEOUT_MS ? this.reads.get(prefix + ACCOUNT_READ_TIMEOUT_MS) : undefined)
+    if (existing) {
+      requestLimits(this.store).count('merged')
+      if (existing.timeout <= timeout) return existing.task
+      let timer: ReturnType<typeof setTimeout>
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error('账户核验超时')), timeout)
+      })
+      return Promise.race([existing.task, deadline]).finally(() => clearTimeout(timer))
+    }
+    const task = this.api.read('futures_usds.' + name, args, timeout)
+    this.reads.set(key, { task, timeout, mode: name.endsWith('Mode') })
+    const clear = () => {
+      if (this.reads.get(key)?.task === task) this.reads.delete(key)
+    }
+    task.then(clear, clear)
+    return task
+  }
+
+  private async getCachedMultiAssetsMode(uid: string, urgent = false): Promise<boolean> {
+    const now = Date.now()
+    if (this.multiAssetCache && this.multiAssetCache.uid === uid && this.multiAssetCache.until > now) {
+      return this.multiAssetCache.multiAssetsMargin
+    }
+    if (!this.api.catalog.entries.has('futures_usds.getCurrentMultiAssetsMode')) {
+      return this.lastKnownMultiAssets.get(uid) ?? false
+    }
+    const revision = this.modeRevision
+    const res = await this.readAccount(
+      uid,
+      'getCurrentMultiAssetsMode',
+      {},
+      urgent ? 5000 : ACCOUNT_READ_TIMEOUT_MS,
+    ).catch(() => undefined)
+    check(this.modeRevision === revision, '账户模式已变化')
+    if (res && [true, false, 'true', 'false'].includes(res.multiAssetsMargin)) {
+      const multiAssetsMargin = String(res.multiAssetsMargin) === 'true'
+      this.lastKnownMultiAssets.set(uid, multiAssetsMargin)
+      this.multiAssetCache = { uid, multiAssetsMargin, until: now + 300_000 }
+      return multiAssetsMargin
+    }
+    // Never cache transient timeouts / errors as false for 5 minutes; fall back to last verified mode (or false) and retry next snapshot.
+    return this.lastKnownMultiAssets.get(uid) ?? false
+  }
+
+  private async resolveAssetUsdPrice(asset: string): Promise<number> {
+    const a = asset.trim().toUpperCase()
+    if (USD_PEGGED_INCOME_ASSETS.has(a)) return 1
+    for (const pair of [`${a}USDT`, `${a}USDC`]) {
+      const mk = Number(this.feeds.currentMark(pair)?.markPrice ?? 0)
+      if (Number.isFinite(mk) && mk > 0) return mk
+      const umTick = Number(this.feeds.item('um', pair)?.price ?? 0)
+      if (Number.isFinite(umTick) && umTick > 0) return umTick
+      const spotTick = Number(this.feeds.item('spot', pair)?.price ?? 0)
+      if (Number.isFinite(spotTick) && spotTick > 0) return spotTick
+    }
+    for (const pair of [`${a}USDT`, `${a}USDC`]) {
+      if (this.api.catalog.entries.has('futures_usds.markPrice')) {
+        const mkRes = await this.api.read('futures_usds.markPrice', { symbol: pair }, 4000).catch(() => null)
+        const item = Array.isArray(mkRes) ? mkRes.find((x) => x.symbol === pair) : mkRes
+        const px = Number(item?.markPrice ?? 0)
+        if (Number.isFinite(px) && px > 0) return px
+      }
+      if (this.api.catalog.entries.has('futures_usds.symbolPriceTicker')) {
+        const tkRes = await this.api.read('futures_usds.symbolPriceTicker', { symbol: pair }, 4000).catch(() => null)
+        const item = Array.isArray(tkRes) ? tkRes.find((x) => x.symbol === pair) : tkRes
+        const px = Number(item?.price ?? 0)
+        if (Number.isFinite(px) && px > 0) return px
+      }
+    }
+    return 0
+  }
+
+  async smartHedgeMode() {
+    const account = this.api.account
+    check(account, '账户未连接')
+    return this.getCachedHedgeMode(this.store.uid(account) || 'account:' + account, 6000)
+  }
+
+  private async getCachedHedgeMode(uid: string, timeout: number): Promise<boolean> {
     const now = Date.now()
     if (this.posModeCache && this.posModeCache.uid === uid && this.posModeCache.until > now) {
       return this.posModeCache.hedgeMode
     }
-    const modeRes = await this.api.read('futures_usds.getCurrentPositionMode', {}, 6000)
+    const revision = this.modeRevision
+    const modeRes = await this.readAccount(uid, 'getCurrentPositionMode', {}, timeout)
+    check(this.modeRevision === revision, '账户模式已变化')
     check(
       modeRes && [true, false, 'true', 'false'].includes(modeRes.dualSidePosition),
       '无法核实账户持仓模式（单向/双向），已拒绝实盘操作',
@@ -265,8 +464,12 @@ export class LiveUmGateway implements UmExecutionPort {
     const priceF = filters.find((f) => f.filterType === 'PRICE_FILTER')
     const notionalF = filters.find((f) => f.filterType === 'MIN_NOTIONAL' || f.filterType === 'NOTIONAL')
     const hasAuthenticLot = Number(lot?.stepSize) > 0 && Number(lot?.minQty) > 0
+    const quoteAsset = inferUmMarginAsset(sym, item?.quoteAsset)
+    const marginAsset = inferUmMarginAsset(sym, item?.marginAsset ?? item?.quoteAsset)
     const entry = {
       until: now + (hasAuthenticLot ? 600_000 : 5_000),
+      quoteAsset,
+      marginAsset,
       stepSize: hasAuthenticLot ? String(lot!.stepSize) : String(lot?.stepSize || '0.001'),
       minQty: hasAuthenticLot ? String(lot!.minQty) : '0',
       tickSize: String(priceF?.tickSize || '0.1'),
@@ -339,6 +542,8 @@ export class LiveUmGateway implements UmExecutionPort {
 
     return {
       symbol: sym,
+      quoteAsset: rules.quoteAsset,
+      marginAsset: rules.marginAsset,
       markPrice,
       bidPrice,
       askPrice,
@@ -404,10 +609,22 @@ export class LiveUmGateway implements UmExecutionPort {
   /**
    * P1-2 (Aligned A2): Whole-account real daily trading PnL from Binance getIncomeHistory (UTC+8 trading day).
    * Sums REALIZED_PNL + COMMISSION + FUNDING_FEE + rebates/insurance in USDT while strictly excluding transfers.
-   * Cached for 30s and invalidated immediately on any live order event. Fail-closed on RPC error!
+   * Cached for 30s and invalidated on fills and account changes. Fail-closed on RPC error!
    */
-  private async fetchExchangeDailyRealizedUsdt(uid: string): Promise<number> {
+  private fetchExchangeDailyRealizedUsdt(uid: string) {
+    const key = uid + ':' + utc8DayKey()
+    if (this.incomeFlight?.key === key) return this.incomeFlight.task
+    const task = this.readDailyIncome(uid)
+    const clear = () => {
+      if (this.incomeFlight?.task === task) this.incomeFlight = undefined
+    }
+    task.then(clear, clear)
+    this.incomeFlight = { key, task }
+    return task
+  }
+  private async readDailyIncome(uid: string): Promise<number> {
     const now = Date.now()
+    const revision = this.accountRevision
     const dayKey = utc8DayKey(now)
     const cacheKey = `${uid}:${dayKey}`
     if (this.incomeCache && this.incomeCache.key === cacheKey && this.incomeCache.until > now) {
@@ -423,6 +640,7 @@ export class LiveUmGateway implements UmExecutionPort {
     let cursorStart = dayStart
     const seenTranIds = new Set<string>()
     let sum = new Decimal(0)
+    let bnbSum = new Decimal(0)
 
     for (let page = 1; page <= 12; page++) {
       const res = await this.api.read(
@@ -440,21 +658,38 @@ export class LiveUmGateway implements UmExecutionPort {
         }
         const t = Number(item?.time ?? dayStart)
         if (t > maxTsInBatch) maxTsInBatch = t
-        const asset = String(item?.asset || 'USDT').toUpperCase()
-        if (asset !== 'USDT') continue
         const kind = String(item?.incomeType || '').toUpperCase()
         if (!REALIZED_INCOME_TYPES.has(kind)) continue
         if (t < dayStart) continue
         const val = new Decimal(item?.income ?? 0)
-        if (val.isFinite()) sum = sum.plus(val)
+        if (!val.isFinite() || val.isZero()) continue
+        const asset = String(item?.asset || 'USDT').trim().toUpperCase()
+        if (USD_PEGGED_INCOME_ASSETS.has(asset)) {
+          sum = sum.plus(val)
+        } else if (asset === 'BNB') {
+          bnbSum = bnbSum.plus(val)
+        }
       }
       if (list.length < 1000) break
       check(page < 12, '当日交易所资金流水条数超过 12,000 条风控核验上限，已触发实盘保护拦截')
       cursorStart = maxTsInBatch > cursorStart ? maxTsInBatch : cursorStart + 1
     }
 
+    if (!bnbSum.isZero()) {
+      const bnbUsd = await this.resolveAssetUsdPrice('BNB')
+      if (bnbUsd > 0) {
+        sum = sum.plus(bnbSum.mul(bnbUsd))
+      } else {
+        check(
+          bnbSum.gte(0),
+          '当日存在 BNB 计价合约手续费或亏损流水，但无法获取 BNB 实时价格折算 USD 日损益，已触发实盘风控保护',
+        )
+      }
+    }
+
     const realized = Number(sum.toFixed(6))
-    this.incomeCache = { key: cacheKey, until: now + 30_000, value: realized }
+    if (this.accountRevision === revision)
+      this.incomeCache = { key: cacheKey, until: now + 30_000, value: realized }
     return realized
   }
 
@@ -471,74 +706,254 @@ export class LiveUmGateway implements UmExecutionPort {
     }
   }
 
+  async getProtectionPositions(symbol: string): Promise<ProtectionPositions> {
+    const { account, uid } = this.assertAuthorized()
+    const sym = symbol.trim().toUpperCase()
+    let guard = this.protectionChecks.get(sym)
+    if (!guard) {
+      guard = {}
+      this.protectionChecks.set(sym, guard)
+    }
+    if (guard.task) {
+      requestLimits(this.store).count('merged')
+      return guard.task
+    }
+    const current = () =>
+      this.protectionChecks.get(sym) === guard &&
+      this.api.account === account &&
+      this.store.uid(account) === uid &&
+      this.risk.config.boundLiveUid === uid
+    const task = this.readAccount(uid, 'positionInformationV3', { symbol: sym }, 6000).then((raw) => {
+      check(current(), '仓位已更新，请重新核验')
+      check(
+        rows(raw, ['positions']).every(
+          (p) => p.symbol === sym && p.positionAmt != null && new Decimal(p.positionAmt).isFinite(),
+        ),
+        '无法核实当前交易对仓位',
+      )
+      return { positions: this.parsePositions(raw, sym).positions, current }
+    })
+    guard.task = task
+    const clear = () => {
+      if (guard.task === task) guard.task = undefined
+    }
+    task.then(clear, clear)
+    return task
+  }
+
+  private parsePositions(posRes: unknown, sym?: string) {
+    const rawPos = rows(posRes, ['positions'])
+    const positions: UmPosition[] = []
+    const levBySymbol = new Map<string, number>()
+    let unrealizedPnlUsdt = 0
+    let usedInitialMargin = 0
+    let targetSymbolLeverage = 0
+    for (const p of rawPos) {
+      const pSym = String(p.symbol || '')
+      const pLev = Number(p.leverage ?? 1)
+      if (pSym && Number.isSafeInteger(pLev) && pLev > 0) {
+        levBySymbol.set(pSym, pLev)
+        if (sym && pSym === sym) targetSymbolLeverage = pLev
+      }
+      const amt = new Decimal(p.positionAmt ?? 0)
+      if (!amt.isFinite() || amt.isZero()) continue
+      const side = amt.gt(0) ? 'LONG' : 'SHORT'
+      const upnl = Number(p.unRealizedProfit ?? 0)
+      const entryPx = Number(p.entryPrice ?? 0)
+      const markPx = Number(p.markPrice ?? entryPx ?? 0)
+      unrealizedPnlUsdt += upnl
+      const explicitInitMargin = Number(p.initialMargin ?? p.positionInitialMargin ?? NaN)
+      if (Number.isFinite(explicitInitMargin) && explicitInitMargin > 0) {
+        usedInitialMargin += explicitInitMargin
+      } else if (markPx > 0) {
+        usedInitialMargin += amt
+          .abs()
+          .mul(markPx)
+          .div(Math.max(1, Number.isFinite(pLev) && pLev > 0 ? pLev : 1))
+          .toNumber()
+      }
+      positions.push({
+        symbol: pSym,
+        side,
+        qty: amt.abs().toFixed(),
+        entryPrice: entryPx,
+        markPrice: markPx,
+        unrealizedPnl: upnl,
+        leverage: Number.isFinite(pLev) && pLev > 0 ? pLev : 1,
+      })
+    }
+    return { positions, levBySymbol, unrealizedPnlUsdt, targetSymbolLeverage, usedInitialMargin }
+  }
+
   /**
    * Fail-closed account, position mode, open-order, and real daily income snapshot (P0-2, P0-5b & P1-2).
    * When `opts?.includeDailyPnl === false` (used strictly for existing position protection & reconciliation),
    * skips `getIncomeHistory` so temporary income-endpoint throttling never blocks re-attaching stop-losses.
    */
-  getAccountSnapshot(
-    symbol?: string,
-    opts?: { includeDailyPnl?: boolean; includeOpenOrders?: boolean },
-  ): Promise<UmAccountSnapshot> {
+  getAccountSnapshot(symbol?: string, opts?: SnapshotOptions): Promise<UmAccountSnapshot> {
     let uid: string
+    const account = this.api.account
     try {
       uid = this.assertAuthorized(false).uid
     } catch (e) {
       return Promise.reject(e)
     }
+    if (opts?.requireAlgoOrders && !this.api.catalog.entries.has('futures_usds.currentAllAlgoOpenOrders'))
+      return Promise.reject(Error('无法核实实盘条件挂单'))
     const sym = symbol ? symbol.trim().toUpperCase() : undefined
     const includeDailyPnl = opts?.includeDailyPnl !== false
     const includeOpenOrders = opts?.includeOpenOrders !== false
-    const flightKey = `${uid}:${sym || '*'}:${includeDailyPnl ? 1 : 0}:${includeOpenOrders ? 1 : 0}`
+    const revision = this.accountRevision
+    const timeout = opts?.urgent ? 6000 : ACCOUNT_READ_TIMEOUT_MS
+    const flightKey = `${timeout}:${uid}:${sym || '*'}:${includeDailyPnl ? 1 : 0}:${includeOpenOrders ? 1 : 0}`
     const existingFlight = this.snapshotInFlight.get(flightKey)
-    if (existingFlight) return existingFlight
+    if (existingFlight) {
+      requestLimits(this.store).count('merged')
+      return existingFlight
+    }
 
     const task = (async (): Promise<UmAccountSnapshot> => {
       const symArgs = sym ? { symbol: sym } : {}
-      const [hedgeMode, balancesRes, posRes, openRes, algoRes, realizedTodayUsdt] = await Promise.all([
-        this.getCachedHedgeMode(uid),
-        this.api.read('futures_usds.futuresAccountBalanceV3', {}, 6000),
-        this.api.read('futures_usds.positionInformationV3', symArgs, 6000),
-        includeOpenOrders ? this.api.read('futures_usds.currentAllOpenOrders', symArgs, 6000) : Promise.resolve([]),
+      const hasAcctInfoTool = this.api.catalog.entries.has('futures_usds.accountInformationV3')
+      const prefetchAcctInfo = hasAcctInfoTool && this.isKnownMultiAssetsMode(uid)
+      const [
+        hedgeMode,
+        multiAssetsMargin,
+        balancesRes,
+        posRes,
+        openRes,
+        algoRes,
+        realizedTodayUsdt,
+        preAcctInfo,
+      ] = await Promise.all([
+        this.getCachedHedgeMode(uid, timeout),
+        this.getCachedMultiAssetsMode(uid, opts?.urgent),
+        this.readAccount(uid, 'futuresAccountBalanceV3', {}, timeout),
+        this.readAccount(uid, 'positionInformationV3', symArgs, timeout),
+        includeOpenOrders
+          ? this.readAccount(uid, 'currentAllOpenOrders', symArgs, timeout)
+          : Promise.resolve([]),
         includeOpenOrders && this.api.catalog.entries.has('futures_usds.currentAllAlgoOpenOrders')
-          ? this.api.read('futures_usds.currentAllAlgoOpenOrders', symArgs, 6000)
+          ? this.readAccount(uid, 'currentAllAlgoOpenOrders', symArgs, timeout)
           : Promise.resolve([]),
         includeDailyPnl ? this.fetchExchangeDailyRealizedUsdt(uid) : Promise.resolve(0),
+        prefetchAcctInfo
+          ? this.readAccount(uid, 'accountInformationV3', {}, 6000).catch(() => null)
+          : Promise.resolve(null),
       ])
 
       const balances = rows(balancesRes, ['balances', 'assets'])
-      const usdtRow = balances.find((b) => b.asset === 'USDT') ?? balances[0] ?? {}
-      const walletBalance = Number(usdtRow.balance ?? usdtRow.walletBalance ?? 0)
-      const availableUsdt = Number(usdtRow.availableBalance ?? usdtRow.free ?? walletBalance)
+      const assets: Record<string, UmAssetBalance> = {}
+      let totalStableWallet = new Decimal(0)
+      let disjointSingleAvail = new Decimal(0)
+      let multiStableAvail = new Decimal(0)
+      let matchedKnownStable = false
 
-      const rawPos = rows(posRes, ['positions'])
-      const positions: UmPosition[] = []
-      let unrealizedPnlUsdt = 0
-      let targetSymbolLeverage = 0
-      for (const p of rawPos) {
-        if (sym && p.symbol === sym && Number.isSafeInteger(Number(p.leverage)) && Number(p.leverage) > 0) {
-          targetSymbolLeverage = Number(p.leverage)
+      for (const b of balances) {
+        const asset = String(b?.asset || 'USDT').trim().toUpperCase()
+        const wbRaw = Number(b?.balance ?? b?.walletBalance ?? 0)
+        const wb = Number.isFinite(wbRaw) ? wbRaw : 0
+        const abRaw = Number(b?.availableBalance ?? b?.free ?? wb)
+        const ab = Number.isFinite(abRaw) ? abRaw : 0
+        const marginAvail = b?.marginAvailable == null ? undefined : String(b.marginAvailable) !== 'false'
+        if (asset === 'USDT' || asset === 'USDC' || wb !== 0 || ab !== 0) {
+          assets[asset] = {
+            asset,
+            walletBalance: wb,
+            availableBalance: ab,
+            ...(b?.crossWalletBalance != null && Number.isFinite(Number(b.crossWalletBalance))
+              ? { crossWalletBalance: Number(b.crossWalletBalance) }
+              : {}),
+            ...(b?.crossUnPnl != null && Number.isFinite(Number(b.crossUnPnl))
+              ? { crossUnPnl: Number(b.crossUnPnl) }
+              : {}),
+            ...(marginAvail !== undefined ? { marginAvailable: marginAvail } : {}),
+          }
         }
-        const amt = new Decimal(p.positionAmt ?? 0)
-        if (!amt.isFinite() || amt.isZero()) continue
-        const side = amt.gt(0) ? 'LONG' : 'SHORT'
-        const upnl = Number(p.unRealizedProfit ?? 0)
-        unrealizedPnlUsdt += upnl
-        positions.push({
-          symbol: String(p.symbol),
-          side,
-          qty: amt.abs().toFixed(),
-          entryPrice: Number(p.entryPrice ?? 0),
-          markPrice: Number(p.markPrice ?? p.entryPrice ?? 0),
-          unrealizedPnl: upnl,
-          leverage: Number(p.leverage ?? 1),
-        })
+        if (USD_PEGGED_INCOME_ASSETS.has(asset)) {
+          matchedKnownStable = true
+          totalStableWallet = totalStableWallet.plus(wb)
+          if (marginAvail !== false) {
+            multiStableAvail = multiStableAvail.plus(ab)
+          }
+        }
+        if (USD_STABLE_MARGIN_ASSETS.has(asset)) {
+          matchedKnownStable = true
+          disjointSingleAvail = disjointSingleAvail.plus(ab)
+        }
       }
 
-      const openOrders = includeOpenOrders ? rows(openRes, ['orders']).map((o) => this.normalizeOrder(o, false)) : []
-      const openAlgoOrders = includeOpenOrders ? rows(algoRes, ['orders']).map((o) => this.normalizeOrder(o, true)) : []
+      const fallbackRow = balances[0] ?? {}
+      const walletBalance = matchedKnownStable
+        ? Number(totalStableWallet.toFixed(8))
+        : Number(fallbackRow.balance ?? fallbackRow.walletBalance ?? 0)
 
-      const equityUsdt = walletBalance + unrealizedPnlUsdt
+      let acctInfo: Dict | null = null
+      if (multiAssetsMargin && hasAcctInfoTool) {
+        const rawAcct = prefetchAcctInfo
+          ? preAcctInfo
+          : await this.readAccount(uid, 'accountInformationV3', {}, 6000).catch(() => null)
+        if (rawAcct && typeof rawAcct === 'object' && !Array.isArray(rawAcct)) {
+          acctInfo = rawAcct as Dict
+        }
+      }
+
+      const {
+        positions,
+        levBySymbol,
+        unrealizedPnlUsdt,
+        targetSymbolLeverage,
+        usedInitialMargin: positionMargin,
+      } = this.parsePositions(posRes, sym)
+      let usedInitialMargin = positionMargin
+      const openOrders = includeOpenOrders
+        ? rows(openRes, ['orders']).map((o) => this.normalizeOrder(o, false))
+        : []
+      const openAlgoOrders = includeOpenOrders
+        ? rows(algoRes, ['orders']).map((o) => this.normalizeOrder(o, true))
+        : []
+      const fallbackLev = targetSymbolLeverage || Math.min(3, this.risk.config.maxLeverage)
+      for (const o of openOrders) {
+        if (o.reduceOnly || o.isAlgo) continue
+        const rem = Decimal.max(0, new Decimal(o.origQty || 0).minus(o.executedQty || 0))
+        const px = Number(o.price ?? 0)
+        if (rem.gt(0) && Number.isFinite(px) && px > 0) {
+          const ordLev = levBySymbol.get(o.symbol) ?? fallbackLev
+          usedInitialMargin += rem.mul(px).div(Math.max(1, ordLev)).toNumber()
+        }
+      }
+
+      const targetMarginAsset = sym ? inferUmMarginAsset(sym, this.rulesCache.get(sym)?.marginAsset) : undefined
+      let equityUsdt = walletBalance + unrealizedPnlUsdt
+      let availableUsdt: number
+      if (multiAssetsMargin) {
+        if (acctInfo?.totalMarginBalance != null && Number.isFinite(Number(acctInfo.totalMarginBalance))) {
+          equityUsdt = Number(acctInfo.totalMarginBalance)
+        }
+        if (acctInfo?.availableBalance != null && Number.isFinite(Number(acctInfo.availableBalance))) {
+          availableUsdt = Number(acctInfo.availableBalance)
+        } else {
+          const baseAvail = matchedKnownStable
+            ? Number(multiStableAvail.toFixed(8))
+            : Number(fallbackRow.availableBalance ?? fallbackRow.free ?? walletBalance)
+          const netFreeEquity = Math.max(0, equityUsdt - usedInitialMargin)
+          availableUsdt = Math.min(baseAvail, netFreeEquity)
+        }
+      } else if (targetMarginAsset) {
+        availableUsdt = matchedKnownStable
+          ? (assets[targetMarginAsset]?.availableBalance ?? 0)
+          : Number(fallbackRow.availableBalance ?? fallbackRow.free ?? walletBalance)
+      } else {
+        availableUsdt = matchedKnownStable
+          ? Number(disjointSingleAvail.toFixed(8))
+          : Number(fallbackRow.availableBalance ?? fallbackRow.free ?? walletBalance)
+      }
+      check(
+        this.accountRevision === revision &&
+          this.api.account === account &&
+          this.accountKey() === 'live:uid:' + uid,
+        '账户已更新，请重新核验',
+      )
       const dailyNetPnlUsdt = realizedTodayUsdt + unrealizedPnlUsdt
 
       return {
@@ -550,6 +965,9 @@ export class LiveUmGateway implements UmExecutionPort {
         realizedTodayUsdt,
         dailyNetPnlUsdt,
         hedgeMode,
+        multiAssetsMargin,
+        ...(targetMarginAsset ? { marginAsset: targetMarginAsset } : {}),
+        assets,
         defaultLeverage: targetSymbolLeverage || Math.min(3, this.risk.config.maxLeverage),
         positions,
         openOrders,
@@ -607,7 +1025,7 @@ export class LiveUmGateway implements UmExecutionPort {
       args.timeInForce = req.timeInForce || 'GTC'
     }
     const ack = await this.api.invoke('futures_usds.newOrder', args, { account, autonomous: true })
-    this.invalidateIncomeCache()
+    this.invalidateIncomeCache([req.symbol])
     return this.normalizeOrder({ ...args, ...ack, clientOrderId: ack?.clientOrderId ?? req.clientOrderId }, false)
   }
 
@@ -637,7 +1055,11 @@ export class LiveUmGateway implements UmExecutionPort {
       }
       if (!req.hedgeMode) args.reduceOnly = 'true'
       const ack = await this.api.invoke('futures_usds.newAlgoOrder', args, { account, autonomous: true })
-      return this.normalizeOrder({ ...args, ...ack, clientAlgoId: ack?.clientAlgoId ?? req.clientAlgoId }, true)
+      this.invalidateAccount([req.symbol])
+      return this.normalizeOrder(
+        { ...args, ...ack, clientAlgoId: ack?.clientAlgoId ?? req.clientAlgoId },
+        true,
+      )
     }
     throw new ExchangeError('UNSUPPORTED', '当前 MCP 目录未提供 futures_usds.newAlgoOrder 条件保护接口', true)
   }
@@ -669,7 +1091,7 @@ export class LiveUmGateway implements UmExecutionPort {
       args.timeInForce = 'GTC'
     }
     const ack = await this.api.invoke('futures_usds.newOrder', args, { account, autonomous: true })
-    this.invalidateIncomeCache()
+    this.invalidateIncomeCache([req.symbol])
     return this.normalizeOrder({ ...args, ...ack, clientOrderId: ack?.clientOrderId ?? req.clientOrderId }, false)
   }
 
@@ -718,12 +1140,14 @@ export class LiveUmGateway implements UmExecutionPort {
         ? { algoId: Number(req.orderId) }
         : { clientAlgoId: req.clientOrderId }
       const r = await this.api.invoke('futures_usds.cancelAlgoOrder', cArgs, { account, autonomous: true })
+      this.invalidateAccount([req.symbol])
       return this.normalizeOrder({ symbol: req.symbol, ...r, algoStatus: r?.algoStatus ?? 'CANCELED' }, true)
     }
     const cArgs: Dict = { symbol: req.symbol }
     if (req.orderId && /^\d+$/.test(req.orderId)) cArgs.orderId = Number(req.orderId)
     else if (req.clientOrderId) cArgs.origClientOrderId = req.clientOrderId
     const r = await this.api.invoke('futures_usds.cancelOrder', cArgs, { account, autonomous: true })
+    this.invalidateAccount([req.symbol])
     return this.normalizeOrder({ symbol: req.symbol, ...r, status: r?.status ?? 'CANCELED' }, false)
   }
 }

@@ -130,7 +130,7 @@ function Board({ m, go, rev, run, nav }: Context) {
         </select>
       </div>
       {!filter.trim() && view !== 'watch' && (
-        <Options items={{ USDT: 'USDT 计价', all: '全部计价' }} value={quote} onChange={setQuote} />
+        <Options items={{ USDT: 'USDT 计价', USDC: 'USDC 计价', all: '全部计价' }} value={quote} onChange={setQuote} />
       )}
       {all && <small>成交额按各自计价币统计，未折算汇率。</small>}
       <Options
@@ -156,7 +156,7 @@ function Board({ m, go, rev, run, nav }: Context) {
               覆盖 {d.covered} / {d.total} ·{' '}
               {view === 'oiChange' ? '5 分钟 OI 变化' : view === 'v' ? '与前一等长窗口比较' : '按成交额筛选'}
             </small>
-            <small>{all ? '全部计价' : 'USDT'}</small>
+            <small>{all ? '全部计价' : quote}</small>
           </div>
           <div className="list">
             <div className="ticker title">
@@ -192,7 +192,7 @@ function Board({ m, go, rev, run, nav }: Context) {
                   </button>
                   <button className="trow" onClick={() => go('行情', { symbol: r.symbol })}>
                     <span>
-                      <b>{all ? r.symbol : r.symbol.replace(/USDT$/, '')}</b>
+                      <b>{all ? r.symbol : r.symbol.replace(new RegExp(quote + '$'), '')}</b>
                       <small>{view === 'volume' ? signed(r.change) : compact(r.volume)}</small>
                     </span>
                     <span>{fmt(r.price)}</span>
