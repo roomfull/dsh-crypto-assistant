@@ -20,6 +20,10 @@ export function sanitizeMessage(
     .replace(/(\b(?:Bearer|(?:proxy-)?authorization\s*[:=]\s*Basic)[ \t]+)[a-z\d._~+/=-]+/gi, '$1' + mask)
     .replace(/(\bhttps?:\/\/[^\s/@:]+:)[^/\s@]+@/gi, '$1' + mask + '@')
     .replace(/(\/(?:oauth2?\/)?callback\?[^\s"'<>#]*?\bcode=)[^&#\s"'<>]+/gi, '$1' + mask)
+    .replace(
+      /(\bhttps?:\/\/(?:api\.day\.app|[^/\s"'<>]*bark[^/\s"'<>]*)\/)(?!push\b|ping\b|healthz\b)[A-Za-z0-9_-]{12,128}(?=[/?#\s"'<>]|$)/gi,
+      '$1' + mask,
+    )
   return forLog ? text.replace(logSecrets, '$1' + mask) : text
 }
 

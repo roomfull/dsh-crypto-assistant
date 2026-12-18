@@ -21,7 +21,7 @@ const call = async (op, args = {}) => {
   const r = await route.fetch(
     new Request('http://local' + route.path, {
       method: 'POST',
-      headers: { host: 'localhost', 'x-dsh-binance': '1', 'content-type': 'application/json' },
+      headers: { host: 'localhost', 'x-dsh-crypto': '1', 'content-type': 'application/json' },
       body: JSON.stringify({ op, args }),
     }),
   )
@@ -96,8 +96,8 @@ try {
   const c = await tool('market_history', { ...params, action: 'sync', from })
   const d = await tool('market_smc', params)
   const state = (job, action = 'get') => tool('research_job', { id: job.id, action })
-  assert.equal((await state(d, 'pause')).state, 'paused')
-  assert.equal((await state(d, 'resume')).state, 'queued')
+  assert.equal((await state(c, 'pause')).state, 'paused')
+  assert.ok(['queued', 'running'].includes((await state(c, 'resume')).state))
   assert.equal((await state(d, 'cancel')).state, 'cancelled')
   const parallel = await timing()
   for (const job of [a, b, c]) {

@@ -615,11 +615,11 @@ export class HookEngine {
   }
 
   async manage(v: Dict, sessionFromAgent?: string): Promise<any> {
+    const action = String(v.action || 'list').trim()
     const callerSession = String(v.sessionId || sessionFromAgent || '').trim()
-    if (callerSession) {
+    if (callerSession && !['list', 'get', 'dry_run'].includes(action)) {
       this.noteActiveSession(callerSession)
     }
-    const action = String(v.action || 'list').trim()
     if (action === 'list') {
       const { env, accountKey } = v.allEnvs ? { env: undefined, accountKey: undefined } : this.currentEnvContext()
       return {

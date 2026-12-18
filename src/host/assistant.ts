@@ -1,4 +1,5 @@
-import { requestLimits } from '../shared/requestLimits'
+import { detectLimit, requestLimits } from '../shared/requestLimits'
+import { ExchangeError } from './catalog'
 import pkg from '../../package.json' with { type: 'json' }
 import { defaults, tradeSymbol, watchDefaults, market, symbol, msg, type Dict } from '../shared/model'
 import { contractLimits, accountRows, readRules, rows, snapshot, check, type Gateway } from './rules'
@@ -28,8 +29,45 @@ import { PaperUmGateway } from './paperUm'
 import { WorkspaceMirror } from './workspaceMirror'
 import { TradePlanManager } from './tradePlan'
 import { HookEngine } from './hooks'
+import { PushNotifier } from './pushNotifier'
 
 const recentLimit = 30
+
+export function isTransientSnapshotError(err: unknown): boolean {
+  if (!err) return false
+  if ((err as any)?.localLimit || err instanceof ExchangeError || detectLimit(err)) return false
+  const text = [
+    (err as any)?.message,
+    (err as any)?.code,
+    (err as any)?.rawError,
+    (err as any)?.cause?.message,
+    (err as any)?.cause?.code,
+    String(err),
+  ]
+    .filter(Boolean)
+    .join(' ')
+  if (
+    /(-1003|\b429\b|\b418\b|限流|请求受限|冷却|\bUID\b|未授权|权限|地区限制|\b451\b|-2015|额外验证|-32042|无法核实实盘条件挂单)/i.test(
+      text,
+    )
+  ) {
+    return false
+  }
+  for (const candidate of [
+    (err as any)?.status,
+    (err as any)?.statusCode,
+    (err as any)?.code,
+    (err as any)?.httpStatus,
+    (err as any)?.cause?.status,
+    (err as any)?.cause?.code,
+  ]) {
+    const num = Number(candidate)
+    if (num === 502 || num === 503 || num === 504) return true
+  }
+  return /(ECONNRESET|EPIPE|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ERR_HTTP2_|before secure TLS connection|socket hang up|fetch failed|Request timed out|-32001|通信异常|请求超时|账户核验超时|\bHTTP (?:502|503|504)\b)/i.test(
+    text,
+  )
+}
 const labels: Dict = {
   open: '挂单',
   history: '订单',
@@ -186,6 +224,7 @@ export class Assistant {
     return target === 'live' ? this.liveUm : this.paperUm
   }
   plans = new TradePlanManager(this.store, this.risk, this.mirror, this.resolveUmPort)
+  push = new PushNotifier(this.store)
   hooks = new HookEngine(
     this.store,
     this.feed,
@@ -217,8 +256,10 @@ export class Assistant {
     const now = Date.now()
     const liveRateLimited = this.risk.config.mode === 'live' && this.api.isRateLimited(now, 'futures_usds')
     if (this.risk.config.mode === 'live' && this.api.ready && !this.recorder.state.stream && !liveRateLimited) {
-      // P1-9: 15s fallback polling when private stream is disconnected (both plans AND standalone order hooks)
-      if (now - this.lastFallbackReconcile >= 15_000) {
+      // P1-9: 15s fallback polling when private stream is disconnected and active trade duty exists;
+      // 60s low-frequency fallback when completely flat with zero active plans, handoffs, or order hooks.
+      const fallbackIntervalMs = this.hasActiveLiveTradeDuty() ? 15_000 : 60_000
+      if (now - this.lastFallbackReconcile >= fallbackIntervalMs) {
         this.lastFallbackReconcile = now
         this.lastRoutineReconcile = now
         void this.plans.reconcileActiveEnv().catch(() => {})
@@ -239,7 +280,43 @@ export class Assistant {
   }, 2500)
   private stopped = false
 
+  hasActiveLiveTradeDuty(): boolean {
+    const uid =
+      this.risk.config.boundLiveUid || (this.api.account ? this.store.uid(this.api.account) : '') || 'unbound'
+    const liveAccKey = 'live:uid:' + uid
+    if (this.plans.getUnfinishedPlanSummary('live', liveAccKey).total > 0) return true
+    try {
+      const foreignRow = this.store.db
+        .prepare(`SELECT 1 AS x FROM quant_foreign_positions WHERE account_key=? LIMIT 1`)
+        .get(liveAccKey) as { x?: number } | undefined
+      if (foreignRow?.x) return true
+    } catch {}
+    if (
+      this.hooks
+        ?.listHooks?.({ env: 'live', accountKey: liveAccKey, status: 'active' })
+        ?.some((h) => h.kind === 'order')
+    ) {
+      return true
+    }
+    if (this.smart?.list?.()?.some((t) => t.active)) return true
+    return false
+  }
+
   constructor() {
+    this.feed.setPriorityUmSymbolsProvider(() => {
+      const syms = new Set<string>(this.risk.config.symbolWhitelist)
+      try {
+        const env = this.risk.config.mode === 'live' ? 'live' : 'paper'
+        const accKey =
+          env === 'live'
+            ? 'live:uid:' + (this.risk.config.boundLiveUid || 'unbound')
+            : 'paper:default'
+        for (const p of this.plans.listPlans({ env, accountKey: accKey, activeOnly: true, limit: 100 })) {
+          if (p.symbol) syms.add(p.symbol)
+        }
+      } catch {}
+      return syms
+    })
     const savedOauth = this.store.get<Dict | null>('oauthConfig', null)
     if (savedOauth) {
       try {
@@ -286,9 +363,28 @@ export class Assistant {
         this.liveUm.invalidateIncomeCache(ev.symbols, !ev.symbols.length)
       }
       this.plans.notifyLiveStreamActivity(ev)
+      if (ev?.balanceDeltas?.length) {
+        for (const d of ev.balanceDeltas) {
+          try {
+            this.push.handleAccountCashflow({
+              accountKey: ev.accountKey,
+              reason: ev.reason,
+              eventTime: ev.eventTime,
+              asset: d.asset,
+              balanceChange: d.balanceChange,
+              walletBalance: d.walletBalance,
+            })
+          } catch {}
+        }
+      }
     }
     this.plans.onWakeNotice = (notice) => this.hooks.enqueuePlanNotice(notice)
     this.plans.onAlert = (text) => notify(text)
+    this.plans.onPushEvent = (ev) => {
+      try {
+        this.push.handlePlanEvent(ev)
+      } catch {}
+    }
 
     this.api.onAccountUID = (account, uid) => {
       if (this.store.uid(account)) return
@@ -454,10 +550,10 @@ export class Assistant {
   }
 
   async dispatchTradePlan(v: Dict, meta: { sessionId?: string; modelId?: string } = {}): Promise<any> {
-    if (meta.sessionId) {
+    const action = String(v.action || 'status').trim()
+    if (meta.sessionId && !['list', 'list_decisions', 'list_experiments'].includes(action)) {
       this.hooks?.noteActiveSession?.(meta.sessionId)
     }
-    const action = String(v.action || 'status').trim()
     const cfg = this.risk.config
     switch (action) {
       case 'status': {
@@ -470,7 +566,23 @@ export class Assistant {
           }
         }
         const port = this.resolveUmPort()
-        const snap = await port.getAccountSnapshot(v.symbol ? String(v.symbol) : undefined)
+        const targetSym = v.symbol ? String(v.symbol) : undefined
+        let snap
+        try {
+          snap = await port.getAccountSnapshot(targetSym)
+        } catch (e) {
+          const rateLimited =
+            port === this.liveUm && Boolean((this.api as any).isRateLimited?.(Date.now(), 'futures_usds'))
+          if (this.stopped || rateLimited || !isTransientSnapshotError(e)) throw e
+          await new Promise((resolve) => setTimeout(resolve, 350))
+          if (
+            this.stopped ||
+            (port === this.liveUm && Boolean((this.api as any).isRateLimited?.(Date.now(), 'futures_usds')))
+          ) {
+            throw e
+          }
+          snap = await port.getAccountSnapshot(targetSym)
+        }
         const activePlans = this.plans.listPlans({
           env: port.env,
           accountKey: port.accountKey(),
@@ -571,6 +683,11 @@ export class Assistant {
       case 'market_chart': {
         const { bars, ...status } = await this.feed.chart(args)
         const { values, levels, last, forming } = analysis(bars)
+        const rawLimit = v.tailLimit != null ? Number(v.tailLimit) : NaN
+        const tail =
+          Number.isFinite(rawLimit) && rawLimit >= 1
+            ? bars.slice(-Math.min(bars.length, Math.trunc(rawLimit)))
+            : bars
         return {
           ...status,
           symbol: v.symbol,
@@ -580,7 +697,8 @@ export class Assistant {
           levels,
           last,
           forming,
-          tail: bars,
+          totalBars: bars.length,
+          tail,
         }
       }
       case 'market_orderbook':
@@ -678,6 +796,7 @@ export class Assistant {
           watch: this.store.get('watch', watchDefaults),
           extra: false,
           quant: qCfg,
+          barkPush: this.push.publicState(),
           quantSummary: {
             paperAccount: paperSnap,
             activePlans:
@@ -817,6 +936,10 @@ export class Assistant {
         return this.paperUm.reset(v.initialUsdt != null ? Number(v.initialUsdt) : undefined)
       case 'rebuildMirror':
         return this.mirror.rebuildAll()
+      case 'saveBarkPushConfig':
+        return this.push.updateFromPanel(v)
+      case 'testBarkPush':
+        return this.push.sendTestPush(v)
       case 'unlockVault': {
         check(typeof v.create === 'boolean', '请刷新本地凭据状态')
         await this.vault.unlock(v.password, v.create)
@@ -1004,6 +1127,7 @@ export class Assistant {
   async close() {
     this.stopped = true
     clearInterval(this.interval)
+    this.push.shutdown()
     this.hooks.shutdown()
     this.recorder.stop()
     this.feed.stop()

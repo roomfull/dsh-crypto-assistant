@@ -1,4 +1,5 @@
 import { detectLimit, requestLimits, responseFailure, type RequestLimits } from '../shared/requestLimits'
+import { H2FetchPool } from '../host/h2Transport'
 import { venueFor } from '../shared/orders'
 import { displayRules, readRules, type Gateway } from '../host/rules'
 import WebSocket from 'ws'
@@ -20,8 +21,10 @@ export function responseError(code: number) {
       : '行情接口 HTTP ' + code
 }
 
+const marketH2Pool = new H2FetchPool()
+
 async function fetchJsonOnce(url: string, timeoutMs = 9500) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
+  const res = await marketH2Pool.fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
   if (!res.ok) {
     const err = await responseFailure(res)
     err.message = responseError(res.status)
@@ -206,11 +209,17 @@ export class Feeds {
   private scanning = false
   private done = false
   private pinnedDetails = new Map<string, number>()
+  private oiFullDemandUntil = 0
+  private oiQueueFullMode = false
+  private priorityUmSymbolsProvider?: () => Iterable<string>
   readonly errors = { spot: '', um: '' }
   constructor(
     private store: Store,
     private getData: (url: string) => Promise<any> = http,
   ) {}
+  setPriorityUmSymbolsProvider(provider: () => Iterable<string>) {
+    this.priorityUmSymbolsProvider = provider
+  }
   async get(url: string, ttl = 3000, background = false) {
     const limits = requestLimits(this.store)
     const host = new URL(url).host,
@@ -262,6 +271,9 @@ export class Feeds {
       throw Error('后台常驻 K 线订阅已达上限 (24)，请先清理旧的唤醒 Hook')
     }
     this.pinnedDetails.set(key, prev + 1)
+    if (mkt === 'um' && !this.oi.has(sym)) {
+      this.nextScan = Math.min(this.nextScan, Date.now())
+    }
     if (!this.done) {
       if (!this.timer) this.timer = setInterval(() => this.maintain(), 1000)
       this.detail(mkt, sym, iv, useMark)
@@ -446,25 +458,77 @@ export class Feeds {
     )
       void this.scanOI()
   }
+  private collectPriorityUmSymbols(watchList: string[]): Set<string> {
+    const out = new Set<string>(['BTCUSDT', 'ETHUSDT'])
+    for (const item of watchList) {
+      if (typeof item === 'string' && item.startsWith('um:')) {
+        const s = item.slice(3).trim().toUpperCase()
+        if (s) out.add(s)
+      }
+    }
+    for (const key of this.pinnedDetails.keys()) {
+      const [mkt, sym] = key.split(':')
+      if (mkt === 'um' && sym) out.add(sym)
+    }
+    for (const key of this.details.keys()) {
+      const [mkt, sym] = key.split(':')
+      if (mkt === 'um' && sym) out.add(sym)
+    }
+    if (this.priorityUmSymbolsProvider) {
+      try {
+        for (const raw of this.priorityUmSymbolsProvider()) {
+          const s = String(raw || '').trim().toUpperCase()
+          if (s) out.add(s)
+        }
+      } catch {}
+    }
+    return out
+  }
   private async scanOI() {
     this.scanning = true
+    let rerunFullImmediately = false
     try {
-      const fav = this.store.get<string[]>('watch', [])
+      const now = Date.now()
+      const fullMode = now < this.oiFullDemandUntil
+      const fav = this.store.get<string[]>('watch', [
+        'spot:BTCUSDT',
+        'spot:ETHUSDT',
+        'um:BTCUSDT',
+        'um:ETHUSDT',
+      ])
+      if (this.queue.length && this.oiQueueFullMode !== fullMode) {
+        this.queue = []
+      }
       if (!this.queue.length) {
-        this.cycleStart = Date.now()
+        this.cycleStart = now
+        this.oiQueueFullMode = fullMode
+        const prioritySet = fullMode ? null : this.collectPriorityUmSymbols(fav)
         this.queue = [...this.tick.um.values()]
-          .filter((r) =>
-            this.quotes.um.has(r.symbol)
+          .filter((r) => {
+            const quoteOk = this.quotes.um.has(r.symbol)
               ? ['USDT', 'USDC'].includes(this.quotes.um.get(r.symbol)!)
-              : /USD[TC]$/.test(r.symbol),
-          )
+              : /USD[TC]$/.test(r.symbol)
+            if (!quoteOk) return false
+            return fullMode || !prioritySet || prioritySet.has(r.symbol)
+          })
           .sort(
             (a, b) =>
               Number(fav.includes('um:' + b.symbol)) - Number(fav.includes('um:' + a.symbol)) ||
               b.volume - a.volume,
           )
           .map((r) => r.symbol)
-        this.batchSize = Math.max(1, Math.ceil(this.queue.length / 235))
+        this.batchSize = fullMode
+          ? Math.max(1, Math.ceil(this.queue.length / 235))
+          : Math.max(1, Math.min(4, this.queue.length || 1))
+      }
+      if (!this.queue.length) {
+        if (!fullMode && Date.now() < this.oiFullDemandUntil) {
+          this.nextScan = 0
+          rerunFullImmediately = true
+        } else {
+          this.nextScan = Math.max(this.nextScan, this.cycleStart + 300000)
+        }
+        return
       }
       const batch = this.queue.splice(0, this.batchSize)
       await Promise.all(
@@ -485,9 +549,18 @@ export class Feeds {
           }
         }),
       )
-      if (!this.queue.length) this.nextScan = Math.max(this.nextScan, this.cycleStart + 300000)
+      if (!fullMode && Date.now() < this.oiFullDemandUntil) {
+        this.queue = []
+        this.nextScan = 0
+        rerunFullImmediately = true
+      } else if (!this.queue.length) {
+        this.nextScan = Math.max(this.nextScan, this.cycleStart + 300000)
+      }
     } finally {
       this.scanning = false
+      if (rerunFullImmediately && !this.done && !this.errors.um && this.tick.um.size) {
+        void this.scanOI()
+      }
     }
   }
   item(m: Market, s: string) {
@@ -507,7 +580,25 @@ export class Feeds {
   }
   async overview(v: Dict) {
     const m = market(v.market)
+    if (m === 'um' && v.sort === 'oiChange') {
+      const wasFull = Date.now() < this.oiFullDemandUntil
+      this.oiFullDemandUntil = Date.now() + 15 * minute
+      if (!wasFull) {
+        this.queue = []
+        this.nextScan = 0
+      }
+    }
     await this.start(m)
+    if (
+      m === 'um' &&
+      v.sort === 'oiChange' &&
+      !this.scanning &&
+      !this.errors.um &&
+      this.tick.um.size &&
+      !this.done
+    ) {
+      void this.scanOI()
+    }
     if (!this.updated[m] && !this.errors[m]) await this.refresh(m).catch(() => {})
     if (!this.updated[m] && !this.latestTicker[m] && !v.stream) {
       for (let i = 0; i < 30 && !this.latestTicker[m] && !this.done; i++)
@@ -924,5 +1015,6 @@ export class Feeds {
       .flat()
       .forEach((w) => w.close())
     this.details.forEach((d) => d.socket.close())
+    marketH2Pool.resetSessions()
   }
 }

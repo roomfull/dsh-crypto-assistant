@@ -1,5 +1,6 @@
 import { detectLimit, type RequestLimits } from '../shared/requestLimits'
 import { diagnostic, toolTimeout, transportError } from './diagnostic'
+import { H2FetchPool } from './h2Transport'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { createServer, type Server } from 'node:http'
@@ -382,12 +383,21 @@ export class BinanceMcp {
     this.oauthConfig = next
     return this.oauthSettings()
   }
+  private h2Pool?: H2FetchPool
+  private readonly request: typeof fetch
   constructor(
     private vault: Vault,
-    private request: typeof fetch = fetch,
+    request?: typeof fetch,
     private open: LoginAction = launch,
     private copy: LoginAction = copyLogin,
-  ) {}
+  ) {
+    if (request) {
+      this.request = request
+    } else {
+      const pool = (this.h2Pool = new H2FetchPool())
+      this.request = pool.fetch
+    }
+  }
   get interaction() {
     return this.interactions.values().next().value?.view
   }
@@ -1033,6 +1043,7 @@ export class BinanceMcp {
     this.renewalError = ''
     this.retryAfter = 0
     for (const c of this.inFlight.keys()) void c.close().catch(() => {})
+    this.h2Pool?.resetSessions()
     this.account = ''
     this.resetCatalog()
     this.message = '未连接'

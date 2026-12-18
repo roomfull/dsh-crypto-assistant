@@ -499,6 +499,245 @@ function QuantAuthSettings({
   )
 }
 
+function BarkPushSettings({ status, run }: { status: Dict; run: Context['run'] }) {
+  const bp: Dict = status.barkPush ?? {
+    enabled: false,
+    hasEndpoint: false,
+    endpointMasked: '',
+    group: 'dsh-quant',
+    ttlSec: null,
+    includePaper: false,
+    events: {
+      fillsAndClose: true,
+      riskAlerts: true,
+      orderHangCancel: false,
+      accountCashflow: false,
+      protectionMove: false,
+    },
+    sentCount: 0,
+    lastSentAt: 0,
+    lastError: '',
+  }
+  const evs: Dict = bp.events ?? {}
+  const [enabled, setEnabled] = useState(Boolean(bp.enabled))
+  const [endpoint, setEndpoint] = useState('')
+  const [group, setGroup] = useState(String(bp.group || 'dsh-quant'))
+  const [ttl, setTtl] = useState(bp.ttlSec != null ? String(bp.ttlSec) : '')
+  const [includePaper, setIncludePaper] = useState(Boolean(bp.includePaper))
+  const [fillsAndClose, setFillsAndClose] = useState(evs.fillsAndClose !== false)
+  const [riskAlerts, setRiskAlerts] = useState(evs.riskAlerts !== false)
+  const [orderHangCancel, setOrderHangCancel] = useState(Boolean(evs.orderHangCancel))
+  const [accountCashflow, setAccountCashflow] = useState(Boolean(evs.accountCashflow))
+  const [protectionMove, setProtectionMove] = useState(Boolean(evs.protectionMove))
+
+  useEffect(() => {
+    if (!status.barkPush) return
+    const cur = status.barkPush
+    const ce = cur.events ?? {}
+    setEnabled(Boolean(cur.enabled))
+    setGroup(String(cur.group || 'dsh-quant'))
+    setTtl(cur.ttlSec != null ? String(cur.ttlSec) : '')
+    setIncludePaper(Boolean(cur.includePaper))
+    setFillsAndClose(ce.fillsAndClose !== false)
+    setRiskAlerts(ce.riskAlerts !== false)
+    setOrderHangCancel(Boolean(ce.orderHangCancel))
+    setAccountCashflow(Boolean(ce.accountCashflow))
+    setProtectionMove(Boolean(ce.protectionMove))
+  }, [
+    status.barkPush?.enabled,
+    status.barkPush?.hasEndpoint,
+    status.barkPush?.endpointMasked,
+    status.barkPush?.group,
+    status.barkPush?.ttlSec,
+    status.barkPush?.includePaper,
+    status.barkPush?.events?.fillsAndClose,
+    status.barkPush?.events?.riskAlerts,
+    status.barkPush?.events?.orderHangCancel,
+    status.barkPush?.events?.accountCashflow,
+    status.barkPush?.events?.protectionMove,
+  ])
+
+  const trimmedEndpoint = endpoint.trim()
+  const trimmedGroup = group.trim() || 'dsh-quant'
+  const trimmedTtl = ttl.trim()
+  const parsedTtl = trimmedTtl === '' ? null : Number(trimmedTtl)
+  const ttlInvalid =
+    trimmedTtl !== '' && (!Number.isSafeInteger(parsedTtl) || (parsedTtl as number) < 1 || (parsedTtl as number) > 31_536_000)
+  const missingEndpointForEnable = enabled && !bp.hasEndpoint && !trimmedEndpoint
+
+  return (
+    <div className="card bnStack">
+      <div className="between">
+        <b>Bark 手机消息推送</b>
+        <small>
+          {bp.enabled
+            ? `已开启 · ${bp.endpointMasked}`
+            : bp.hasEndpoint
+              ? `已暂停 · ${bp.endpointMasked}`
+              : '未配置'}
+        </small>
+      </div>
+      <small>
+        由本地 Node 内核零 Token 异步直推手机，即使 AI 会话休眠也能毫秒级送达止盈止损、成交与风控通知；推送失败或超时绝不阻塞实盘交易与止损挂单。
+      </small>
+      {bp.lastError ? (
+        <small className="neg">最近推送异常：{bp.lastError}</small>
+      ) : bp.lastSentAt > 0 ? (
+        <small>
+          本次运行已推送 {bp.sentCount ?? 0} 条 · 最近送达 {time(bp.lastSentAt, true)}
+        </small>
+      ) : null}
+      <Options
+        items={{ off: '暂停推送', on: '开启推送' }}
+        value={enabled ? 'on' : 'off'}
+        onChange={(v) => setEnabled(v === 'on')}
+      />
+      <label>
+        Bark 推送地址或设备密钥
+        <input
+          type="password"
+          autoComplete="off"
+          value={endpoint}
+          onChange={(e) => setEndpoint(e.target.value)}
+          placeholder={
+            bp.hasEndpoint
+              ? `已保存 ${bp.endpointMasked}（留空保持原地址，填写新地址则覆盖）`
+              : '粘贴 https://api.day.app/你的密钥 或完整示例链接'
+          }
+        />
+      </label>
+      <div className="two">
+        <label>
+          通知分组 (group)
+          <input
+            value={group}
+            maxLength={64}
+            onChange={(e) => setGroup(e.target.value)}
+            placeholder="dsh-quant"
+          />
+        </label>
+        <label>
+          历史保留秒数 (ttl，留空长期保留)
+          <input
+            inputMode="numeric"
+            value={ttl}
+            onChange={(e) => setTtl(e.target.value)}
+            placeholder="留空不自动清理历史"
+          />
+        </label>
+      </div>
+      {ttlInvalid && <small className="neg">ttl 请填写 1 ~ 31536000 的正整数秒，或留空长期保留通知历史。</small>}
+      <small>推送事件分类（点击切换开启 / 关闭）：</small>
+      <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+        <button
+          type="button"
+          className={fillsAndClose ? 'accent' : 'sub'}
+          onClick={() => setFillsAndClose((x) => !x)}
+        >
+          {fillsAndClose ? '✓ ' : ''}成交与平仓盈亏
+        </button>
+        <button
+          type="button"
+          className={riskAlerts ? 'accent' : 'sub'}
+          onClick={() => setRiskAlerts((x) => !x)}
+        >
+          {riskAlerts ? '✓ ' : ''}紧急风控告警
+        </button>
+        <button
+          type="button"
+          className={orderHangCancel ? 'accent' : 'sub'}
+          onClick={() => setOrderHangCancel((x) => !x)}
+        >
+          {orderHangCancel ? '✓ ' : ''}委托挂单与撤单
+        </button>
+        <button
+          type="button"
+          className={accountCashflow ? 'accent' : 'sub'}
+          onClick={() => setAccountCashflow((x) => !x)}
+        >
+          {accountCashflow ? '✓ ' : ''}非交易资金变动
+        </button>
+        <button
+          type="button"
+          className={protectionMove ? 'accent' : 'sub'}
+          onClick={() => setProtectionMove((x) => !x)}
+        >
+          {protectionMove ? '✓ ' : ''}移动止损/止盈
+        </button>
+        <button
+          type="button"
+          className={includePaper ? 'accent' : 'sub'}
+          onClick={() => setIncludePaper((x) => !x)}
+        >
+          {includePaper ? '✓ ' : ''}包含模拟盘 (Paper)
+        </button>
+      </div>
+      {missingEndpointForEnable && <small className="warn">开启推送前请先在上方粘贴您的 Bark 地址或密钥。</small>}
+      <div className="row" style={{ flexWrap: 'wrap' }}>
+        <button
+          className="accent"
+          type="button"
+          disabled={ttlInvalid || missingEndpointForEnable}
+          onClick={() =>
+            run(async () => {
+              await api('saveBarkPushConfig', {
+                enabled,
+                ...(trimmedEndpoint ? { endpoint: trimmedEndpoint } : {}),
+                group: trimmedGroup,
+                ttlSec: parsedTtl,
+                includePaper,
+                events: {
+                  fillsAndClose,
+                  riskAlerts,
+                  orderHangCancel,
+                  accountCashflow,
+                  protectionMove,
+                },
+              })
+              setEndpoint('')
+            }, 'Bark 推送设置已保存')
+          }
+        >
+          保存推送设置
+        </button>
+        <button
+          className="sub"
+          type="button"
+          disabled={ttlInvalid || (!bp.hasEndpoint && !trimmedEndpoint)}
+          onClick={() =>
+            run(
+              () =>
+                api('testBarkPush', {
+                  ...(trimmedEndpoint ? { endpoint: trimmedEndpoint } : {}),
+                  group: trimmedGroup,
+                  ttlSec: parsedTtl,
+                }),
+              '测试推送已发送，请查看手机 Bark 通知',
+            )
+          }
+        >
+          发送测试推送
+        </button>
+        {bp.hasEndpoint && (
+          <button
+            className="sub"
+            type="button"
+            onClick={() =>
+              run(async () => {
+                await api('saveBarkPushConfig', { clearEndpoint: true, enabled: false })
+                setEndpoint('')
+                setEnabled(false)
+              }, '已清除本地 Bark 推送地址')
+            }
+          >
+            清除地址
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export function Settings({ status, run, go }: Context) {
   const unlocked = status.vault?.unlocked
   const [working, setWorking] = useState(''),
@@ -631,6 +870,7 @@ export function Settings({ status, run, go }: Context) {
         <small>原生写操作工具生成确认卡片后，本人单击确认即可直接提交。</small>
       </div>
       <QuantAuthSettings status={status} run={run} go={go} />
+      <BarkPushSettings status={status} run={run} />
       <h3>数据连接</h3>
       <p>
         现货　{status.errors?.spot || '公开行情 · 按需连接'}

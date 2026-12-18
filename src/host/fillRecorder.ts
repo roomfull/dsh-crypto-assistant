@@ -10,12 +10,19 @@ import { msg, type Dict } from '../shared/model'
 import { sanitizeMessage } from './catalog'
 import { resolveOrderCommissionUsdt, type UmOrderEvent } from './autoGateway'
 
+export type UmAccountBalanceDelta = {
+  asset: string
+  walletBalance: string
+  balanceChange: string
+}
+
 export type UmAccountUpdateEvent = {
   accountKey: string
   reason: string
   symbols: string[]
   eventTime: number
   multiAssetsMargin?: boolean
+  balanceDeltas?: UmAccountBalanceDelta[]
 }
 
 export function parseUmStreamAccountUpdate(e: Dict, accountKey: string): UmAccountUpdateEvent | null {
@@ -23,12 +30,23 @@ export function parseUmStreamAccountUpdate(e: Dict, accountKey: string): UmAccou
   if (e.e === 'ACCOUNT_UPDATE') {
     const a = e.a && typeof e.a === 'object' ? e.a : {}
     const rawPositions = Array.isArray(a.P) ? a.P : []
+    const rawBalances = Array.isArray(a.B) ? a.B : []
     const symbols = [...new Set<string>(rawPositions.map((p: any) => String(p?.s || '')).filter(Boolean))]
+    const balanceDeltas: UmAccountBalanceDelta[] = []
+    for (const b of rawBalances) {
+      const asset = String(b?.a || '').trim().toUpperCase()
+      const bc = String(b?.bc ?? '0').trim()
+      const wb = String(b?.wb ?? '0').trim()
+      if (asset && Number.isFinite(Number(bc)) && Number(bc) !== 0) {
+        balanceDeltas.push({ asset, walletBalance: wb, balanceChange: bc })
+      }
+    }
     return {
       accountKey,
       reason: String(a.m || 'UPDATE'),
       symbols,
       eventTime: Number(e.T ?? e.E ?? Date.now()),
+      ...(balanceDeltas.length ? { balanceDeltas } : {}),
     }
   }
   if (e.e === 'ACCOUNT_CONFIG_UPDATE') {
@@ -135,12 +153,30 @@ function gapLabels(gaps: Gap[]) {
   const date = (ms: number) => new Date(ms + 8 * 3600000).toISOString().slice(0, 10)
   return gaps.map(({ from, to, reason }) => date(from) + ' 至 ' + date(to - 1) + ' · ' + reason)
 }
+export type FillRecorderOptions = {
+  wsBaseUrl?: string
+  pingIntervalMs?: number
+  pongTimeoutMs?: number
+  initialBackoffMs?: number
+  maxBackoffMs?: number
+  stableResetMs?: number
+}
+
 export class FillRecorder {
   private epoch = 0
   private ws?: WebSocket
   private timer?: NodeJS.Timeout
   private renew?: NodeJS.Timeout
-  private lastAttempt = 0
+  private pingTimer?: NodeJS.Timeout
+  private reconnectTimer?: NodeJS.Timeout
+  private connecting = false
+  private backoffMs: number
+  private readonly wsBaseUrl: string
+  private readonly pingIntervalMs: number
+  private readonly pongTimeoutMs: number
+  private readonly initialBackoffMs: number
+  private readonly maxBackoffMs: number
+  private readonly stableResetMs: number
   private connected = ''
   private syncing = false
   private queued?: {
@@ -161,7 +197,16 @@ export class FillRecorder {
     private store: Store,
     private paused: () => boolean,
     private resolveUsdPrice?: (asset: string) => number,
-  ) {}
+    opts: FillRecorderOptions = {},
+  ) {
+    this.wsBaseUrl = opts.wsBaseUrl ?? 'wss://fstream.binance.com/private/ws/'
+    this.pingIntervalMs = opts.pingIntervalMs ?? 25_000
+    this.pongTimeoutMs = opts.pongTimeoutMs ?? 65_000
+    this.initialBackoffMs = opts.initialBackoffMs ?? 2_500
+    this.maxBackoffMs = opts.maxBackoffMs ?? 60_000
+    this.stableResetMs = opts.stableResetMs ?? 15_000
+    this.backoffMs = this.initialBackoffMs
+  }
   private valid(n: number) {
     return (
       n === this.epoch &&
@@ -175,6 +220,7 @@ export class FillRecorder {
     if (this.connected === this.api.account && this.timer) return
     this.stop()
     this.connected = this.api.account
+    this.backoffMs = this.initialBackoffMs
     this.state.gaps = gapLabels(
       this.store.get('gaps:fillCursor:' + this.store.ledgerAccount(this.connected), []),
     )
@@ -185,31 +231,111 @@ export class FillRecorder {
         return
       }
       if ((this.api as any).isRateLimited?.(Date.now(), 'futures_usds')) return
-      if (!this.ws && Date.now() - this.lastAttempt > 300000) void this.connect(n)
+      if (!this.ws && !this.connecting && !this.reconnectTimer) void this.connect(n)
       void this.sync()
     }
     this.timer = setInterval(tick, 120000)
     this.timer.unref()
     setImmediate(tick)
   }
+  private scheduleReconnect(n: number) {
+    if (!this.valid(n) || this.ws || this.connecting || this.reconnectTimer) return
+    const now = Date.now()
+    const rateLimited = Boolean((this.api as any).isRateLimited?.(now, 'futures_usds'))
+    const rlRetryMs = rateLimited
+      ? Number(this.api.rateLimitInfo?.(now, 'futures_usds')?.remainingMs ?? 0)
+      : 0
+    const jitter = Math.floor(Math.random() * Math.min(400, Math.max(50, this.backoffMs * 0.2)))
+    const delay = rateLimited
+      ? Math.max(this.backoffMs, rlRetryMs + 250)
+      : Math.min(this.maxBackoffMs, this.backoffMs) + jitter
+    if (!rateLimited) {
+      this.backoffMs = Math.min(this.maxBackoffMs, this.backoffMs * 2)
+    }
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined
+      if (!this.valid(n)) return
+      if ((this.api as any).isRateLimited?.(Date.now(), 'futures_usds')) {
+        this.scheduleReconnect(n)
+        return
+      }
+      if (!this.ws && !this.connecting) void this.connect(n)
+    }, delay)
+    this.reconnectTimer.unref()
+  }
   private async connect(n: number) {
-    this.lastAttempt = Date.now()
+    if (this.connecting || this.ws || !this.valid(n)) return
+    if ((this.api as any).isRateLimited?.(Date.now(), 'futures_usds')) {
+      this.scheduleReconnect(n)
+      return
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = undefined
+    }
+    this.connecting = true
     try {
       const key = await this.api.userStream()
-      if (!this.valid(n)) return
-      const ws = (this.ws = new WebSocket('wss://fstream.binance.com/private/ws/' + key, {
+      if (!this.valid(n)) {
+        this.connecting = false
+        return
+      }
+      const ws = (this.ws = new WebSocket(this.wsBaseUrl + key, {
         handshakeTimeout: 12000,
         maxPayload: 1024 * 1024,
       }))
+      this.connecting = false
+      let openedAt = 0
+      let lastAliveAt = Date.now()
+      const noteAlive = () => {
+        const ts = Date.now()
+        lastAliveAt = ts
+        if (openedAt > 0 && ts - openedAt >= this.stableResetMs) {
+          this.backoffMs = this.initialBackoffMs
+        }
+      }
       ws.on('open', () => {
-        if (this.valid(n)) this.state.stream = true
-        else ws.terminate()
+        if (!this.valid(n) || this.ws !== ws) {
+          ws.terminate()
+          return
+        }
+        openedAt = Date.now()
+        lastAliveAt = openedAt
+        this.state.stream = true
+        clearInterval(this.pingTimer)
+        this.pingTimer = setInterval(() => {
+          if (!this.valid(n) || this.ws !== ws) {
+            ws.terminate()
+            return
+          }
+          const ts = Date.now()
+          if (ts - lastAliveAt > this.pongTimeoutMs) {
+            ws.terminate()
+            return
+          }
+          if (openedAt > 0 && ts - openedAt >= this.stableResetMs) {
+            this.backoffMs = this.initialBackoffMs
+          }
+          try {
+            if (ws.readyState === WebSocket.OPEN) ws.ping()
+          } catch {
+            ws.terminate()
+          }
+        }, this.pingIntervalMs)
+        this.pingTimer.unref()
+      })
+      ws.on('ping', () => {
+        if (this.ws === ws) noteAlive()
+      })
+      ws.on('pong', () => {
+        if (this.ws === ws) noteAlive()
       })
       ws.on('message', (data) => {
         if (!this.valid(n)) {
           ws.terminate()
           return
         }
+        noteAlive()
         try {
           const e = JSON.parse(data.toString())
           if (e.e === 'listenKeyExpired') {
@@ -242,6 +368,13 @@ export class FillRecorder {
         this.ws = undefined
         this.state.stream = false
         clearInterval(this.renew)
+        this.renew = undefined
+        clearInterval(this.pingTimer)
+        this.pingTimer = undefined
+        if (openedAt > 0 && Date.now() - openedAt >= this.stableResetMs) {
+          this.backoffMs = this.initialBackoffMs
+        }
+        this.scheduleReconnect(n)
       })
       this.renew = setInterval(async () => {
         if (!this.valid(n)) {
@@ -257,7 +390,11 @@ export class FillRecorder {
       }, 30 * 60000)
       this.renew.unref()
     } catch {
-      if (this.valid(n)) this.state.stream = false
+      this.connecting = false
+      if (this.valid(n)) {
+        this.state.stream = false
+        this.scheduleReconnect(n)
+      }
     }
   }
   accept(fills: Fill[]) {
@@ -427,13 +564,19 @@ export class FillRecorder {
   stop() {
     this.epoch++
     this.connected = ''
-    this.lastAttempt = 0
+    this.connecting = false
+    this.backoffMs = this.initialBackoffMs
     this.syncing = false
     this.queued?.resolve()
     this.queued = undefined
     clearInterval(this.timer)
     this.timer = undefined
     clearInterval(this.renew)
+    this.renew = undefined
+    clearInterval(this.pingTimer)
+    this.pingTimer = undefined
+    clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = undefined
     clearTimeout(this.flushTimer)
     this.flushTimer = undefined
     this.buffer = []

@@ -16,7 +16,10 @@ const tools: Record<string, [string, string]> = {
     '币安大盘自选和涨跌榜。market=spot 或 um，q 搜索，sort 可选 volume 或 change。',
     'market q sort asc favorites quote',
   ],
-  market_chart: ['查看 K 线及已收盘指标、支撑压力。使用完整代码 BTCUSDT。', 'market symbol interval mark'],
+  market_chart: [
+    '查看 K 线及已收盘指标、支撑压力。使用完整代码 BTCUSDT；默认返回完整历史 K 线，传 tailLimit（如 24）可仅截取最近 N 根 K 线明细（指标与支撑压力仍按全量历史计算）。',
+    'market symbol interval mark tailLimit',
+  ],
   market_derivatives: ['永续资金费、持仓量、基差和多空比。', 'symbol'],
   market_scanner: [
     '扫描市场，sort 为 p1/p5/p15 涨跌幅、v1/v5/v15 放量倍数、oiChange 或 volume，asc 升序。',
@@ -75,6 +78,8 @@ const type = (k: string) =>
         'unfilledTimeoutSec',
         'afterSeq',
         'limit',
+        'tailLimit',
+        'waitMs',
       ].includes(k)
       ? 'number'
       : ['spec', 'marketSnapshot', 'inSampleMetrics', 'outOfSampleMetrics', 'paperMetrics'].includes(k)

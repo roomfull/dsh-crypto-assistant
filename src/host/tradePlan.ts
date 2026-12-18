@@ -16,6 +16,7 @@ import {
   type UmOrderEvent,
 } from './autoGateway'
 import type { WorkspaceMirror } from './workspaceMirror'
+import type { PlanPushEvent } from './pushNotifier'
 import type { Dict } from '../shared/model'
 
 export type PlanStatus =
@@ -289,6 +290,98 @@ export class TradePlanManager {
 
   onWakeNotice?: (notice: PlanWakeNotice) => void
   onAlert?: (text: string) => void
+  onPushEvent?: (ev: PlanPushEvent) => void
+
+  private emitEntryFillPush(p: TradePlanRecord, role: 'ENTRY' | 'ADD', sliceQty: string, slicePrice: number) {
+    if (!this.onPushEvent) return
+    try {
+      const openQty = Decimal.max(0, new Decimal(p.filledQty || '0').minus(p.closedQty || '0')).toFixed()
+      this.onPushEvent({
+        kind: 'entry_fill',
+        env: p.env,
+        planId: p.planId,
+        role,
+        symbol: p.symbol,
+        side: p.side,
+        leverage: p.leverage,
+        sliceQty,
+        slicePrice,
+        filledQty: p.filledQty,
+        targetQty: p.targetQty,
+        openQty,
+        avgEntryPrice: p.avgEntryPrice,
+        stopLossPrice: p.stopLossPrice,
+        takeProfitPrice: p.takeProfitPrice,
+      })
+    } catch {}
+  }
+
+  private emitClosePush(p: TradePlanRecord, sliceQty: string, sliceExitPrice: number, didTerminalClose: boolean) {
+    if (!this.onPushEvent) return
+    try {
+      const remainingQty = Decimal.max(0, new Decimal(p.filledQty || '0').minus(p.closedQty || '0')).toFixed()
+      this.onPushEvent({
+        kind: 'plan_close',
+        env: p.env,
+        planId: p.planId,
+        didTerminalClose,
+        symbol: p.symbol,
+        side: p.side,
+        leverage: p.leverage,
+        sliceQty,
+        sliceExitPrice,
+        filledQty: p.filledQty,
+        closedQty: p.closedQty,
+        remainingQty,
+        avgEntryPrice: p.avgEntryPrice,
+        avgExitPrice: p.avgExitPrice,
+        realizedPnl: p.realizedPnl,
+        feeUsdt: p.feeUsdt,
+        closeReason: p.closeReason,
+      })
+    } catch {}
+  }
+
+  private emitRiskAlertPush(env: 'paper' | 'live', symbol: string, dedupeKey: string, message: string) {
+    if (!this.onPushEvent || !message) return
+    try {
+      this.onPushEvent({
+        kind: 'risk_alert',
+        env,
+        symbol,
+        dedupeKey,
+        message,
+      })
+    } catch {}
+  }
+
+  private emitOrderHangCancelPush(
+    p: TradePlanRecord,
+    action: 'placed' | 'canceled',
+    role: 'ENTRY' | 'ADD' | 'CLOSE',
+    qty: string,
+    price: number | null,
+    reason?: string,
+  ) {
+    if (!this.onPushEvent) return
+    try {
+      this.onPushEvent({
+        kind: 'order_hang_cancel',
+        env: p.env,
+        planId: p.planId,
+        action,
+        role,
+        symbol: p.symbol,
+        side: p.side,
+        leverage: p.leverage,
+        qty,
+        price,
+        stopLossPrice: p.stopLossPrice,
+        takeProfitPrice: p.takeProfitPrice,
+        ...(reason ? { reason } : {}),
+      })
+    } catch {}
+  }
 
   constructor(
     private readonly store: Store,
@@ -1060,6 +1153,7 @@ export class TradePlanManager {
         ? `[日亏熔断与强制复盘] 实盘当日累计净盈亏 ${dailyNetPnlUsdt.toFixed(2)} USDT 已触及红线 -${cap} USDT，已锁死今日新开/加仓权限，请立即复盘今日亏损原因并更新工作区记忆`
         : `[模拟盘日亏复盘唤醒] 模拟盘当日累计净盈亏 ${dailyNetPnlUsdt.toFixed(2)} USDT 已触及复盘阈值 -${cap} USDT（模拟培养模式未锁盘，请立即复盘亏损交易、检验策略假设后再决定后续操作）`
     this.onAlert?.(msg)
+    this.emitRiskAlertPush(env, symbol, `daily_loss:${dayKey}`, msg)
     this.onWakeNotice?.({
       env,
       accountKey,
@@ -1134,6 +1228,7 @@ export class TradePlanManager {
     this.risk.setPaused(true)
     const alertText = `[安全冻结] ${symbol} 触发币安 MCP 额外验证 (-32042)，已自动暂停 AI 新开仓，请在完成验证后手动恢复`
     this.onAlert?.(alertText)
+    this.emitRiskAlertPush(env, symbol, `mcp_32042:${symbol}`, alertText)
     this.onWakeNotice?.({
       env,
       accountKey,
@@ -1672,6 +1767,8 @@ export class TradePlanManager {
         )
         .run(rawOrderExec.toFixed(), nextCumQuote.toFixed(8), now, p.accountKey, cid)
     }
+    const role: 'ENTRY' | 'ADD' = existingRow?.role === 'ADD' ? 'ADD' : 'ENTRY'
+    this.emitEntryFillPush(p, role, sliceDelta.toFixed(), sliceAvgPx)
     return true
   }
 
@@ -2129,6 +2226,10 @@ export class TradePlanManager {
       }
 
       const latest = this.getPlan(plan.planId)!
+      if (latest.status === 'ENTRY_WORKING' && new Decimal(latest.filledQty).lt(latest.targetQty)) {
+        const pendingQty = Decimal.max(0, new Decimal(latest.targetQty).minus(latest.filledQty)).toFixed()
+        this.emitOrderHangCancelPush(latest, 'placed', 'ENTRY', pendingQty, latest.entryPrice)
+      }
       this.recordDecisionInternal({
         env: port.env,
         accountKey: envKey,
@@ -2701,6 +2802,14 @@ export class TradePlanManager {
       }
 
       const latest = this.getPlan(planId)!
+      if (
+        entryType === 'LIMIT' &&
+        !TERMINAL_PLAN_STATES.has(latest.status) &&
+        new Decimal(latest.filledQty).lt(latest.targetQty)
+      ) {
+        const pendingAdd = Decimal.max(0, new Decimal(latest.targetQty).minus(latest.filledQty)).toFixed()
+        this.emitOrderHangCancelPush(latest, 'placed', 'ADD', pendingAdd, latest.entryPrice)
+      }
       this.recordDecisionInternal({
         env: port.env,
         accountKey: envKey,
@@ -2767,6 +2876,7 @@ export class TradePlanManager {
   private emitCriticalNotice(p: TradePlanRecord, message: string, event = 'PLAN_PROTECTION_REATTACHED') {
     if (!message) return
     this.onAlert?.(message)
+    this.emitRiskAlertPush(p.env, p.symbol, `${event}:${p.planId}`, message)
     this.onWakeNotice?.({
       env: p.env,
       accountKey: p.accountKey,
@@ -3558,9 +3668,13 @@ export class TradePlanManager {
     }
     if (closedActToMirror) {
       this.mirror.appendJsonl('trades.jsonl', closedActToMirror)
-      const closedNet = (closedActToMirror as TradePlanRecord).realizedPnl - (closedActToMirror as TradePlanRecord).feeUsdt
+      const closedSnap = closedActToMirror as TradePlanRecord
+      if (closedSnap.status === 'CLOSED') {
+        this.emitClosePush(closedSnap, closedSnap.closedQty, closedSnap.avgExitPrice, true)
+      }
+      const closedNet = closedSnap.realizedPnl - closedSnap.feeUsdt
       if (closedNet < 0) {
-        this.checkPostCloseDailyLossWakeup(closedActToMirror as TradePlanRecord)
+        this.checkPostCloseDailyLossWakeup(closedSnap)
       }
     }
     if (flatNoticeSnap && critMsg) {
@@ -3790,8 +3904,16 @@ export class TradePlanManager {
 
     if (closedTransitioned) {
       this.mirror.appendJsonl('trades.jsonl', p)
+      this.emitClosePush(p, delta.toFixed(), p.avgExitPrice, true)
       const closedNet = p.realizedPnl - p.feeUsdt
       if (closedNet < 0) this.checkPostCloseDailyLossWakeup(p)
+    } else if (delta.gt(0) && !TERMINAL_PLAN_STATES.has(p.status)) {
+      const qOrd = this.findPlanOrder(p.accountKey, p.symbol, clientOrderId)
+      const slicePx =
+        qOrd && new Decimal(qOrd.execQty || '0').gt(0)
+          ? Number(new Decimal(qOrd.cumQuote || '0').div(qOrd.execQty).toFixed(6))
+          : p.avgExitPrice
+      this.emitClosePush(p, delta.toFixed(), slicePx, false)
     } else if (p.status === 'CLOSED' && feeAdd > 0) {
       this.mirror.syncClosedTradeRow(p)
     }
@@ -4179,6 +4301,8 @@ export class TradePlanManager {
     let needDrainHandoffs = false
     let needVerifyRevivedRisk = false
     let fillIncreased = false
+    let fillPushSnap: { p: TradePlanRecord; role: 'ENTRY' | 'ADD'; sliceQty: string; slicePx: number } | null = null
+    let cancelPushSnap: { p: TradePlanRecord; role: 'ENTRY' | 'ADD'; qty: string } | null = null
     let criticalReviveAlert: string | undefined = opts?.criticalAlert
     let planSymbol = order.symbol
 
@@ -4358,6 +4482,12 @@ export class TradePlanManager {
             this.savePlan(p)
             this.store.db.exec('COMMIT')
             fillIncreased = true
+            fillPushSnap = {
+              p: { ...p },
+              role: ordRow.role === 'ADD' ? 'ADD' : 'ENTRY',
+              sliceQty: sliceDelta.toFixed(),
+              slicePx: effPx,
+            }
             shouldProtect = true
             needVerifyRevivedRisk = true
             return
@@ -4404,6 +4534,12 @@ export class TradePlanManager {
           p.lastExposureAddAt = now
           this.emptySnapCounts.delete(p.planId)
           fillIncreased = true
+          fillPushSnap = {
+            p: { ...p },
+            role: ordRow.role === 'ADD' ? 'ADD' : 'ENTRY',
+            sliceQty: sliceDelta.toFixed(),
+            slicePx: effPx,
+          }
         }
 
         const openExposure = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
@@ -4427,6 +4563,11 @@ export class TradePlanManager {
           p.closedAt = now
           this.clearRiskWatchdogInMemory(p)
           this.mirror.appendJsonl('trades.jsonl', p)
+          cancelPushSnap = {
+            p: { ...p },
+            role: ordRow.role === 'ADD' ? 'ADD' : 'ENTRY',
+            qty: p.targetQty,
+          }
         } else if (p.status === 'REGISTERED' || p.status === 'RECONCILING') {
           p.status = 'ENTRY_WORKING'
         }
@@ -4438,6 +4579,14 @@ export class TradePlanManager {
       }
     })
 
+    if (fillPushSnap) {
+      const fp: { p: TradePlanRecord; role: 'ENTRY' | 'ADD'; sliceQty: string; slicePx: number } = fillPushSnap
+      this.emitEntryFillPush(fp.p, fp.role, fp.sliceQty, fp.slicePx)
+    }
+    if (cancelPushSnap) {
+      const cp: { p: TradePlanRecord; role: 'ENTRY' | 'ADD'; qty: string } = cancelPushSnap
+      this.emitOrderHangCancelPush(cp.p, 'canceled', cp.role, cp.qty, cp.p.entryPrice, cp.p.closeReason)
+    }
     if (needDrainHandoffs) {
       await this.drainPendingHandoffs(port, planSymbol)
       return true
@@ -4785,6 +4934,7 @@ export class TradePlanManager {
 
         if (opts?.criticalAlert) {
           this.onAlert?.(opts.criticalAlert)
+          this.emitRiskAlertPush(p.env, p.symbol, `reattach:${p.planId}`, opts.criticalAlert)
           this.onWakeNotice?.({
             env: p.env,
             accountKey: p.accountKey,
@@ -4836,7 +4986,9 @@ export class TradePlanManager {
         p.status = 'EMERGENCY_CLOSING'
         p.lastError = '止损单挂设失败，触发本地紧急市价平仓兜底 · ' + errMsg
         this.savePlan(p)
-        this.onAlert?.(`[紧急风控] ${p.symbol} 止损单提交失败（${errMsg}），正在自动执行市价平仓保护！`)
+        const emgMsg = `[紧急风控] ${p.symbol} 止损单提交失败（${errMsg}），正在自动执行市价平仓保护！`
+        this.onAlert?.(emgMsg)
+        this.emitRiskAlertPush(p.env, p.symbol, `sl_fail:${p.planId}`, emgMsg)
         triggerEmergency = true
       }
     })
@@ -5215,9 +5367,12 @@ export class TradePlanManager {
     this.savePlan(p)
     if (didClose) {
       this.mirror.appendJsonl('trades.jsonl', p)
+      this.emitClosePush(p, closedDelta.toFixed(), exitPrice, true)
       if (p.realizedPnl - p.feeUsdt < 0) {
         this.checkPostCloseDailyLossWakeup(p)
       }
+    } else if (closedDelta.gt(0) && !deferTerminalClose && !TERMINAL_PLAN_STATES.has(p.status)) {
+      this.emitClosePush(p, closedDelta.toFixed(), exitPrice, false)
     }
   }
 
@@ -6055,7 +6210,24 @@ export class TradePlanManager {
           }
         }
 
-        return this.getPlan(planId)!
+        const updatedPlan = this.getPlan(planId)!
+        if (this.onPushEvent) {
+          try {
+            const curOpen = Decimal.max(0, new Decimal(updatedPlan.filledQty).minus(updatedPlan.closedQty)).toFixed()
+            this.onPushEvent({
+              kind: 'protection_move',
+              env: updatedPlan.env,
+              planId: updatedPlan.planId,
+              symbol: updatedPlan.symbol,
+              side: updatedPlan.side,
+              openQty: curOpen,
+              avgEntryPrice: updatedPlan.avgEntryPrice,
+              stopLossPrice: updatedPlan.stopLossPrice,
+              takeProfitPrice: updatedPlan.takeProfitPrice,
+            })
+          } catch {}
+        }
+        return updatedPlan
       })
     })
   }
@@ -6107,6 +6279,7 @@ export class TradePlanManager {
                 p.closedAt = now
                 this.savePlan(p)
                 this.mirror.appendJsonl('trades.jsonl', p)
+                this.emitOrderHangCancelPush(p, 'canceled', 'ENTRY', p.targetQty, p.entryPrice, reason)
                 return
               }
             } else {
@@ -6142,6 +6315,9 @@ export class TradePlanManager {
         }
 
         const openExposure = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
+        const canceledUnfilled = Decimal.max(0, new Decimal(p.targetQty).minus(p.filledQty)).toFixed()
+        const ordRole: 'ENTRY' | 'ADD' =
+          this.findPlanOrder(p.accountKey, p.symbol, p.entryClientId)?.role === 'ADD' ? 'ADD' : 'ENTRY'
         if (openExposure.lte(0)) {
           const now = Date.now()
           p.status = 'CANCELED'
@@ -6150,11 +6326,17 @@ export class TradePlanManager {
           p.closedAt = now
           this.savePlan(p)
           this.mirror.appendJsonl('trades.jsonl', p)
+          if (new Decimal(canceledUnfilled).gt(0)) {
+            this.emitOrderHangCancelPush(p, 'canceled', ordRole, canceledUnfilled, p.entryPrice, reason)
+          }
         } else {
           p.targetQty = p.filledQty
           p.status = 'PROTECTING'
           this.savePlan(p)
           needProtect = true
+          if (new Decimal(canceledUnfilled).gt(0)) {
+            this.emitOrderHangCancelPush(p, 'canceled', ordRole, canceledUnfilled, p.entryPrice, reason)
+          }
         }
       })
     } finally {
@@ -6325,6 +6507,7 @@ export class TradePlanManager {
           p.closedAt = now
           this.savePlan(p)
           this.mirror.appendJsonl('trades.jsonl', p)
+          this.emitOrderHangCancelPush(p, 'canceled', 'ENTRY', p.targetQty, p.entryPrice, p.closeReason)
           return
         }
 
@@ -6632,7 +6815,22 @@ export class TradePlanManager {
       })
     }
 
-    return this.getPlan(planId)!
+    const finalClosePlan = this.getPlan(planId)!
+    if (
+      closeType === 'LIMIT' &&
+      !TERMINAL_PLAN_STATES.has(finalClosePlan.status) &&
+      finalClosePlan.closeClientId
+    ) {
+      const closeRow = this.findPlanOrder(finalClosePlan.accountKey, finalClosePlan.symbol, finalClosePlan.closeClientId)
+      const pendCloseQty = closeRow
+        ? Decimal.max(0, new Decimal(closeRow.origQty || '0').minus(closeRow.execQty || '0')).toFixed()
+        : Decimal.max(0, new Decimal(finalClosePlan.filledQty).minus(finalClosePlan.closedQty)).toFixed()
+      if (new Decimal(pendCloseQty).gt(0)) {
+        const limitPx = Number(input.price ?? input.closePrice ?? 0) || null
+        this.emitOrderHangCancelPush(finalClosePlan, 'placed', 'CLOSE', pendCloseQty, limitPx)
+      }
+    }
+    return finalClosePlan
   }
 
   /**
@@ -6673,8 +6871,31 @@ export class TradePlanManager {
             fallbackPx,
           )
           if (delta.gt(0)) {
-            p.closeFilledQty = new Decimal(p.closeFilledQty || '0').plus(delta).toFixed()
-            this.finalizeClosedPlan(p, delta, sliceExitPrice, 'ACTIVE_LIMIT_CLOSE_PARTIAL', Number(res.order.feeUsdt || 0))
+            const newCloseExec = new Decimal(p.closeFilledQty || '0').plus(delta)
+            const orderFee = Number(res.order.feeUsdt || 0)
+            p.closeFilledQty = newCloseExec.toFixed()
+            const prevOrdRow = this.findPlanOrder(p.accountKey, p.symbol, p.closeClientId)
+            if (prevOrdRow) {
+              const prevCumQuote = Decimal.max(0, new Decimal(prevOrdRow.cumQuote || '0'))
+              const nextCumQuote = prevCumQuote.plus(delta.mul(sliceExitPrice))
+              const nextFee = Number((Number(prevOrdRow.feeUsdt || 0) + orderFee).toFixed(6))
+              this.store.db
+                .prepare(
+                  `UPDATE quant_plan_orders SET order_id = CASE WHEN ? != '' THEN ? ELSE order_id END, exec_qty=?, cum_quote=?, fee_usdt=?, status=?, updated_at=? WHERE account_key=? AND client_order_id=?`,
+                )
+                .run(
+                  res.order.orderId || '',
+                  res.order.orderId || '',
+                  Decimal.max(new Decimal(prevOrdRow.execQty || '0'), newCloseExec).toFixed(),
+                  nextCumQuote.toFixed(8),
+                  nextFee,
+                  String(res.order.status || prevOrdRow.status || 'CANCELED'),
+                  Date.now(),
+                  p.accountKey,
+                  p.closeClientId,
+                )
+            }
+            this.finalizeClosedPlan(p, delta, sliceExitPrice, 'ACTIVE_LIMIT_CLOSE_PARTIAL', orderFee)
             p.avgExitPrice = nextPlanAvgExitPrice
             // R5-08: Queue SL/TP downsize BEFORE throwing if cancel was unconfirmed after discovering a partial fill!
             const remNow = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
@@ -6691,10 +6912,24 @@ export class TradePlanManager {
         }
         check(res.ok, `撤销在途限价平仓挂单未获确认 (${res.error || 'UNKNOWN'})`)
 
+        const closeRow = this.findPlanOrder(p.accountKey, p.symbol, p.closeClientId)
+        const effectiveCloseExec = Decimal.max(
+          new Decimal(closeRow?.execQty || '0'),
+          new Decimal(p.closeFilledQty || '0'),
+          new Decimal(res.order?.executedQty || '0'),
+        )
+        const canceledCloseQty = closeRow
+          ? Decimal.max(0, new Decimal(closeRow.origQty || '0').minus(effectiveCloseExec)).toFixed()
+          : '0'
+        const canceledClosePx = res.order && Number(res.order.price) > 0 ? Number(res.order.price) : null
+
         p.closeClientId = ''
         p.closeOrderId = ''
         p.closeFilledQty = '0'
         p.closeFeeUsdt = 0
+        if (new Decimal(canceledCloseQty).gt(0)) {
+          this.emitOrderHangCancelPush(p, 'canceled', 'CLOSE', canceledCloseQty, canceledClosePx, 'ACTIVE_LIMIT_CLOSE_CANCELED')
+        }
 
         const rem = Decimal.max(0, new Decimal(p.filledQty).minus(p.closedQty))
         if (rem.lte(0)) {
@@ -7534,6 +7769,12 @@ export class TradePlanManager {
           if (!prevForeign || prevForeign.qty !== heldQ.toFixed()) {
             const msg = `[外部未知持仓安全隔离] 检测到 ${pos.symbol} ${pos.side} 实际持仓 ${heldQ.toFixed()} 无本地 AI 交易计划归属。系统已保留该仓位及原有挂单不误平、计入总敞口并冻结该合约 AI 新开/加仓，请核实是否为人工仓位`
             this.onAlert?.(msg)
+            this.emitRiskAlertPush(
+              port.env,
+              pos.symbol,
+              `foreign:${pos.symbol}:${pos.side}:${heldQ.toFixed()}`,
+              msg,
+            )
             this.onWakeNotice?.({
               env: port.env,
               accountKey,
@@ -7677,6 +7918,7 @@ export class TradePlanManager {
           this.clearRiskWatchdogInMemory(p)
           this.savePlan(p)
           this.mirror.appendJsonl('trades.jsonl', p)
+          this.emitOrderHangCancelPush(p, 'canceled', 'ENTRY', p.targetQty, p.entryPrice, p.closeReason)
           return
         }
         recheck = this.risk.exceedsMergedHardRisk({

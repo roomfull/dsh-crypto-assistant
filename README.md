@@ -24,8 +24,8 @@
 
 - **免登录即用的专业看盘侧栏**：安装即直连现货与 U 本位 / 币本位公开行情流。支持 1 分钟至 1 周 K 线、MA / EMA / BOLL / MACD / RSI / KDJ / ATR、支撑压力位、实时盘口深度、1 / 5 / 15 分钟短时涨跌与放量异动雷达、永续资金费率、持仓量（OI）、期现基差、多空比以及币安公告 + PANews 快讯聚合。
 - **纯本机 SQLite 驱动的 SMC 与量化回测**：内置独立 Worker 规则引擎，无需消耗大模型 Token 即可在侧栏一键识别 **BOS / CHoCH / FVG / 订单块（OB）/ 流动性扫取**，运行 **SMC · 趋势 · 量价 · 资金** 四维多因子评分排行，并基于币安官方公开历史归档执行含样本内外切分、资金费与滑点计入的策略回测与实盘成交归因复盘。
-- **21 个 AI 对话工具 + 侧栏实时联动**：在聊天中一句话让模型扫全市场放量品种、解读结构信号、按自然语言生成策略 JSON 并跑 90 天回测，或通过声明式 JSON 条件挂零 Token 盯盘哨兵（`hook_manage`）；每轮回答自动挂载侧栏跳转入口，一键切到对应交易对图表或回测报告。
-- **双通道物理隔离交易护栏**：原生 `tool_execute` 写操作（下单、撤单、调杠杆、改模式、划转等）永远只生成**待本人点击的确认卡片**；受控自主交易正门 `trade_plan`（U 本位永续）默认关闭（`手动确认`），仅在本人于侧栏显式开启 `AI 自主 · 模拟盘` 或绑定真实 UID 的 `AI 自主 · 实盘` 时运行，且强制由本地程序托管止损保护与独立硬风控校验；本地凭据采用 `scrypt + AES-256-GCM` 加密落盘。
+- **21 个 AI 对话工具 + 多会话协同与侧栏联动**：在聊天中一句话让模型扫全市场放量品种、一步直返结构与多因子评分（`waitMs`）、轻量截取盘中 K 线尾部（`tailLimit`）、生成策略 JSON 并跑 90 天回测，或通过声明式 JSON 条件挂零 Token 盯盘哨兵（`hook_manage`）；旁观会话只读查询绝不抢占主值班会话的唤醒路由，每轮回答自动挂载侧栏跳转入口。
+- **双通道物理隔离交易护栏 + Bark 手机零 Token 直推**：原生 `tool_execute` 写操作（下单、撤单、调杠杆、改模式、划转等）永远只生成**待本人点击的确认卡片**；受控自主交易正门 `trade_plan`（U 本位永续，支持 USDT / USDC 保证金）默认关闭（`手动确认`），仅在本人于侧栏显式开启 `AI 自主 · 模拟盘` 或绑定真实 UID 的 `AI 自主 · 实盘` 时运行，强制由本地程序托管止损保护与独立硬风控校验，并支持通过 **Bark** 将开平仓成交、净盈亏结算与风控告警零 Token 直推手机；本地凭据采用 `scrypt + AES-256-GCM` 加密落盘。
 
 ---
 
@@ -50,7 +50,7 @@
 固定版本、免编译，且完全跳过安装期脚本执行（含模拟盘旧表 `update_time → updated_at` 与早期持仓 `created_at` 自动无损迁移，无需重置模拟盘；升级前建议先备份本地数据库）：
 
 ```sh
-dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.2.7/dsh-crypto-assistant-3.2.7.tgz --ignore-scripts
+dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.2.9/dsh-crypto-assistant-3.2.9.tgz --ignore-scripts
 ```
 
 ### 方式二：直接从 GitHub 仓库一键安装
@@ -77,7 +77,8 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 | **专业 K 线与盘口** | 点击任意交易对 →「行情」 | 1 分钟至 1 周周期；主图叠加 MA、EMA、BOLL、支撑压力及 SMC 图层（BOS / CHoCH、FVG、OB、扫取），副图切换成交量、MACD、RSI、KDJ、ATR；盘口页展示买卖深度与逐笔成交。 |
 | **合约衍生品指标** | 永续 →「行情 → 合约数据」 | 汇总标记价、指数价、资金费率与下次结算时间、持仓量（OI）、期现基差、全市场/大户多空比与主动买卖比。 |
 | **公告与快讯** | 顶部「资讯」 | 按币种或关键词实时检索币安官方公告与 PANews 快讯（例如输入 `BTCUSDT` 自动按 `BTC` 过滤），点击直达原文。 |
-| **本地价格与放量提醒** | 顶部「提醒」 | 支持价格上穿 / 下穿、5 分钟涨跌 % 与 5 分钟放量倍数提醒；越线触发侧栏与系统原生通知，同侧不重复告警，断线恢复后自动标注补报。 |
+| **本地价格与放量提醒** | 顶部「提醒」 | 支持价格上穿 / 下穿、5 分钟涨跌 % 与 5 分钟放量倍数提醒；越线触发侧栏与系统原生通知，同侧不重复告警，断线恢复后自动标注补报；「AI 唤醒与计划」按监控中、已暂停和历史记录分组管理事件哨兵与受控交易计划。 |
+| **Bark 手机消息推送** | 顶部「设置 → Bark 手机消息推送」 | 本地 Node 内核零 Token 异步直推手机（休眠不漏报，异常绝不阻塞实盘挂单）；默认推送开/加仓分片合并成交、止盈止损净盈亏结算与风控告警，可选开启挂撤单、保护位移动、资金费/划转变动及模拟盘通知，支持一键测试连通。 |
 | **账户查询与本地记录** | 顶部「账户」 | Agentic 子账户授权后可查现货、U 本位、币本位余额、持仓、当前委托、条件单、成交与资金费；操作日志按币安真实 UID 隔离归档并支持按筛选条件导出 CSV。 |
 | **人工确认交易与原生工具** | 顶部「交易」 | 支持现货（含 OCO / OTOCO）、U 本位与币本位手动拟单、买一/卖一快捷填价、未登录杠杆保证金试算；「高级 → 原生工具」支持按中英文与业务域检索全部 MCP 原生工具 Schema 与最近回执。 |
 | **智能追价平仓** | 「账户 → 资产持仓」 | 针对选定方向仓位，使用 `GTX`（Post-Only 只做 Maker）按买一/卖一自动追价减仓或平仓，支持设定等待间隔、追价次数、总时限及可选的到期后 15 秒窗口市价兜底。 |
@@ -112,9 +113,9 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 <details>
 <summary><b>展开查看全部 21 个内置工具清单与大数据分页机制</b></summary>
 
-- **公开行情与资讯（6 个）**：`market_overview`、`market_chart`、`market_derivatives`、`market_scanner`、`market_orderbook`、`market_news`
-- **量化研究与回测（7 个）**：`market_smc`、`market_score`、`strategy_library`、`strategy_backtest`、`strategy_performance`、`market_history`、`research_job`
-- **零 Token 唤醒与受控交易计划（2 个）**：`hook_manage`、`trade_plan`
+- **公开行情与资讯（6 个）**：`market_overview`、`market_chart`（支持 `tailLimit` 轻量截取最近 N 根 K 线，指标与支撑压力仍按全量历史计算）、`market_derivatives`、`market_scanner`、`market_orderbook`、`market_news`
+- **量化研究与回测（7 个）**：`market_smc`（支持 `waitMs` 单步同步等待直返）、`market_score`（支持 `waitMs` 单步同步等待直返）、`strategy_library`、`strategy_backtest`、`strategy_performance`、`market_history`、`research_job`
+- **零 Token 唤醒与受控交易计划（2 个）**：`hook_manage`、`trade_plan`（旁观会话执行 `list / get / dry_run` 或 `status / audit` 只读查询时，严格保持原值班会话唤醒路由不被抢占）
 - **本地提醒与续页（2 个）**：`alert_manage`、`binance_result_page`
 - **授权账户与官方 MCP 桥接（4 个）**：`account_overview`、`account_orders`、`tool_search`、`tool_execute`
 
@@ -135,7 +136,7 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 ### 2. 本地加密与数据隐私
 
 - **凭据加密存储**：首次连接前需在「设置」创建至少 6 位的本地解锁口令。OAuth 令牌与可选英文公告流只读 HMAC 凭据均通过随机盐 + `scrypt` 派生密钥、使用 **`AES-256-GCM`** 加密后存入 `$DSH_HOME/data/crypto-assistant/assistant.sqlite`（默认 `~/.dsh/data/crypto-assistant/`）。口令与派生密钥不落盘，退出 DSH 后自动重新锁定。
-- **明文日志边界**：本地错误诊断日志 `mcp-errors.jsonl` 会自动脱敏 API Key、私钥、签名、令牌与密码，但保留原始业务报错、UID、订单号等字段以便排障；导出的 CSV、策略库 `research.sqlite` 与分页缓存为本机明文数据，分享前请自行检查。查询结果进入对话上下文后将发送至你在 DSH 所选的模型服务商，使用云端模型前请留意账户隐私。
+- **明文日志边界**：本地错误诊断日志 `mcp-errors.jsonl` 会自动脱敏 API Key、私钥、签名、令牌、密码与 Bark 推送设备密钥（公网 Bark 端点强制校验 HTTPS），但保留原始业务报错、UID、订单号等字段以便排障；导出的 CSV、策略库 `research.sqlite` 与分页缓存为本机明文数据，分享前请自行检查。查询结果进入对话上下文后将发送至你在 DSH 所选的模型服务商，使用云端模型前请留意账户隐私。
 
 ### 3. 交易确认与异常回查
 
@@ -146,21 +147,20 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 
 ## 源码构建与自动化验证
 
-3.2.7 新增 USDC 计价与单/联合保证金分池校验、分市场独立限流冷却与请求统计，并进一步收敛实盘巡检挂单读取与止损失效复核边界。以下命令用于本地构建和验证 3.2.7：
+3.2.9 新增 Bark 手机消息零 Token 直推、原生 HTTP/2 单飞多路复用连接池与零字节安全重试边界、私有流 WS 心跳保活与分级兜底巡检、OI 异动按需全市场扫描，以及多会话只读不抢路由与 `market_chart(tailLimit)` / `market_smc` / `market_score(waitMs)` 工具增强。以下命令用于本地构建和验证 3.2.9：
 
-- 现货展示共用 20 秒余额缓存。合约巡检在私有流正常时复用未变化的挂单数据。成交及账户变化唤醒跨交易对敞口和日亏核验，收盘 Hook 按需取行情。
-- 止损失效后按交易对核实仓位。待核实期间告警并阻止计划加仓。退出实盘模式前必须核实遗留挂单，紧急暂停可独立生效。
-- 现货、U 本位、币本位 MCP 独立冷却。公开行情与研究任务按市场共享限制，遇 429、418 或 `-1003` 停止对应读取，保存冷却截止时间。研究任务恢复时错峰继续。
-- U 本位普通账户快照的余额、持仓、普通挂单、条件挂单及两类模式查询单次最多等待 12 秒。日损益和紧急订单回查仍为 6 秒，整次工具调用可能包含多个步骤。
-- 有请求活动时每分钟汇总到本地数据目录的 `request-stats.jsonl`。统计 MCP 工具调用、公开行情及研究读取、缓存命中和合并、限流及慢查询。无法推断托管服务端的实际 IP 总用量。
+- **Bark 手机推送与故障隔离**：支持粘贴裸设备密钥、官方/局域网自建地址或 `curl` 示例；分片成交 2.5 秒合并推送、平仓结清精确计算 USDT/USDC 净盈亏，5xx 单次重试、超时或失败绝不阻塞实盘交易与保护单，界面与日志全程脱敏设备密钥。
+- **原生 HTTP/2 多路复用与网络自愈**：`H2FetchPool` 单飞 ALPN 建连复用单条 TLS 连接并内置 25 秒 H2 PING 保活（支持 `NODE_USE_ENV_PROXY` 代理旁路与非 H2 回退）；严格遵守零字节安全重试边界（仅握手前断连与 `REFUSED_STREAM` 自动自愈，已发出 POST 绝不盲目重发，响应体半截断流必抛 `ECONNRESET`）；`trade_plan(status)` 遇瞬时网络抖动单次重读自愈（限流或权限错误不重试）。
+- **私有流保活、分级巡检与按需 OI 扫描**：实盘私有流新增 WS Ping/Pong 保活与秒级退避重连，断流期间有在途交易职责时 15 秒兜底巡检、完全空仓无挂单时降频至 60 秒；常驻 OI 轮询仅扫描高优关注集合，查询 `oiChange` 异动榜时按需激活 15 分钟全市场扫描并自动收敛。
+- **多会话协同、限流冷却与请求遥测**：跨会话只读查询（`status / audit / list / get / dry_run`）不篡改值班唤醒会话；现货、U 本位、币本位 MCP 与公开行情独立冷却熔断，每分钟脱敏汇总本地 `request-stats.jsonl`。
 
 ```sh
 npm ci
 node --import tsx scripts/rate-regression.mjs  # 本地模拟请求量回归，不连接交易所
 npm run check        # 依次执行 TypeScript 类型检查、离线单测、前后台构建与隔离环境冒烟测试
-npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.7.tgz
+npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.9.tgz
 # 退出 DeepSeek Harness 后安装本地构建
-dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.2.7.tgz" --offline --ignore-scripts
+dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.2.9.tgz" --offline --ignore-scripts
 ```
 
 如已安装 Playwright，可用 `node scripts/check-hook-panel.cjs` 离线检查提醒页。可选环境变量 `CHROME_BIN` 指定浏览器路径，`HOOK_PREVIEW_DIR` 指定已有截图目录。

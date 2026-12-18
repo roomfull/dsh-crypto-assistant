@@ -264,7 +264,7 @@ export class LiveUmGateway implements UmExecutionPort {
       rulesVerified?: boolean
     }
   >()
-  private incomeFlight?: { key: string; task: Promise<number> }
+  private incomeFlights = new Map<string, { task: Promise<number>; timeout: number }>()
   private incomeCache: { key: string; until: number; value: number } | null = null
   private posModeCache: { uid: string; hedgeMode: boolean; until: number } | null = null
   private multiAssetCache: { uid: string; multiAssetsMargin: boolean; until: number } | null = null
@@ -297,7 +297,7 @@ export class LiveUmGateway implements UmExecutionPort {
   invalidateIncomeCache(symbols?: string[], ordersChanged = true) {
     this.invalidateAccount(symbols, ordersChanged)
     this.incomeCache = null
-    this.incomeFlight = undefined
+    this.incomeFlights.clear()
   }
 
   invalidateCaches() {
@@ -611,18 +611,32 @@ export class LiveUmGateway implements UmExecutionPort {
    * Sums REALIZED_PNL + COMMISSION + FUNDING_FEE + rebates/insurance in USDT while strictly excluding transfers.
    * Cached for 30s and invalidated on fills and account changes. Fail-closed on RPC error!
    */
-  private fetchExchangeDailyRealizedUsdt(uid: string) {
-    const key = uid + ':' + utc8DayKey()
-    if (this.incomeFlight?.key === key) return this.incomeFlight.task
-    const task = this.readDailyIncome(uid)
+  private fetchExchangeDailyRealizedUsdt(uid: string, timeout = ACCOUNT_READ_TIMEOUT_MS) {
+    const prefix = uid + ':' + utc8DayKey() + ':'
+    const key = prefix + timeout
+    const existing =
+      this.incomeFlights.get(key) ??
+      (timeout < ACCOUNT_READ_TIMEOUT_MS
+        ? this.incomeFlights.get(prefix + ACCOUNT_READ_TIMEOUT_MS)
+        : undefined)
+    if (existing) {
+      requestLimits(this.store).count('merged')
+      if (existing.timeout <= timeout) return existing.task
+      let timer: ReturnType<typeof setTimeout>
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error('账户核验超时')), timeout)
+      })
+      return Promise.race([existing.task, deadline]).finally(() => clearTimeout(timer))
+    }
+    const task = this.readDailyIncome(uid, timeout)
+    this.incomeFlights.set(key, { task, timeout })
     const clear = () => {
-      if (this.incomeFlight?.task === task) this.incomeFlight = undefined
+      if (this.incomeFlights.get(key)?.task === task) this.incomeFlights.delete(key)
     }
     task.then(clear, clear)
-    this.incomeFlight = { key, task }
     return task
   }
-  private async readDailyIncome(uid: string): Promise<number> {
+  private async readDailyIncome(uid: string, timeout = ACCOUNT_READ_TIMEOUT_MS): Promise<number> {
     const now = Date.now()
     const revision = this.accountRevision
     const dayKey = utc8DayKey(now)
@@ -646,7 +660,7 @@ export class LiveUmGateway implements UmExecutionPort {
       const res = await this.api.read(
         'futures_usds.getIncomeHistory',
         { startTime: cursorStart, limit: 1000 },
-        6000,
+        timeout,
       )
       const list = Array.isArray(res) ? res : rows(res, ['incomes', 'rows', 'data'])
       let maxTsInBatch = cursorStart
@@ -836,7 +850,7 @@ export class LiveUmGateway implements UmExecutionPort {
         includeOpenOrders && this.api.catalog.entries.has('futures_usds.currentAllAlgoOpenOrders')
           ? this.readAccount(uid, 'currentAllAlgoOpenOrders', symArgs, timeout)
           : Promise.resolve([]),
-        includeDailyPnl ? this.fetchExchangeDailyRealizedUsdt(uid) : Promise.resolve(0),
+        includeDailyPnl ? this.fetchExchangeDailyRealizedUsdt(uid, timeout) : Promise.resolve(0),
         prefetchAcctInfo
           ? this.readAccount(uid, 'accountInformationV3', {}, 6000).catch(() => null)
           : Promise.resolve(null),

@@ -4,17 +4,17 @@ import { randomUUID } from 'node:crypto'
 import { dataDir, type Store } from './store'
 import { safeTree, sanitizeMessage } from './catalog'
 import { initialSettings, source, validateSettings, type Settings } from '../research/history'
-import { ref, runWork, type Work } from '../research/tasks'
+import { ref, reportSlice, runWork, type Work } from '../research/tasks'
 import { requireOK } from '../research/rules'
 import { watchDefaults, type Dict } from '../shared/model'
 export const researchTools: Record<string, [string, string]> = {
   market_smc: [
-    '启动已收盘结构分析，返回任务 id。smc 参数含 left/right、obLookback、gapBps、breakBy、useBody、expiry。',
-    'market symbol interval smc to',
+    '启动已收盘结构分析（BOS/CHoCH/FVG/OB/流动性扫取）。smc 参数含 left/right、obLookback、gapBps、breakBy、useBody、expiry；传 waitMs（如 8000，上限 15000）可在指定毫秒内同步等待并直返完整结构结果，省略或超时则返回任务 id。',
+    'market symbol interval smc to waitMs',
   ],
   market_score: [
-    '按需计算多空评分。scope 为 single/watch/market，model 为 smc、trend、volume、capital、composite、版本 id 或配置。action=last 仅查上次结果。',
-    'market symbol interval higher scope model direction quote to action smc',
+    '按需计算多空评分。scope 为 single/watch/market，model 为 smc、trend、volume、capital、composite、版本 id 或配置；传 waitMs（如 8000，上限 15000）可同步等待直返结果，action=last 仅查上次结果。',
+    'market symbol interval higher scope model direction quote to action smc waitMs',
   ],
   strategy_library: [
     '查询或保存策略及评分模型。action=list/validate/save，kind=strategy/model。先通过 list 查看 example 与内置模型。',
@@ -44,7 +44,7 @@ export function researchSchema(key: string, params: string) {
       k === 'model'
         ? { anyOf: [{ type: 'string' }, { type: 'object' }] }
         : {
-            type: ['from', 'to', 'offset'].includes(k)
+            type: ['from', 'to', 'offset', 'waitMs'].includes(k)
               ? 'integer'
               : ['config', 'smc'].includes(k)
                 ? 'object'
@@ -71,6 +71,7 @@ type Task = {
   worker?: Worker
   resolve?: (value: any) => void
   reject?: (err: Error) => void
+  waiters?: Set<() => void>
   private: boolean
   short: boolean
 }
@@ -91,6 +92,18 @@ export function researchNav(op: string, args: Dict, report?: Dict) {
       quote: report?.quote || args.quote || 'USDT',
     }),
   }
+}
+function slimReportForAi(op: string, result: any, args: Dict = {}) {
+  if (!result || typeof result !== 'object') return result
+  if ((op === 'smc' || result.op === 'smc') && Array.isArray(result.bars)) {
+    const { bars, ...rest } = result
+    return {
+      ...rest,
+      barCount: bars.length,
+      ...(bars.length > 0 ? { lastBar: bars.at(-1) } : {}),
+    }
+  }
+  return reportSlice(result, args)
 }
 const hidden = ['ingest', 'capture', 'performance', 'snapshot', 'assign']
 const quick = [
@@ -284,6 +297,7 @@ export class Research {
             t.resumeAt = m.until
             t.progress = { label: m.error }
             this.queue.push(t)
+            this.notifyWaiters(t)
             this.pump()
             return
           }
@@ -318,6 +332,7 @@ export class Research {
     if (error) {
       t.state = 'failed'
       t.error = sanitizeMessage(error)
+      this.notifyWaiters(t)
       t.reject?.(Error(t.error))
     } else {
       t.state = 'done'
@@ -328,6 +343,7 @@ export class Research {
         (!result?.results?.length || result.incomplete < result.results.length)
       )
         this.store.set('researchDay', new Date().toISOString().slice(0, 10))
+      this.notifyWaiters(t)
       t.resolve?.(result)
       if (t.work.op === 'ingest' && result && !this.directoryBusy && !this.active('capture'))
         this.schedule('capture', {})
@@ -358,9 +374,32 @@ export class Research {
       this.shutdowns.add(p)
       void p.finally(() => this.shutdowns.delete(p))
     }
+    this.notifyWaiters(t)
     t.reject?.(Error('任务已停止'))
   }
-  private view(t: Task, full = false) {
+  private notifyWaiters(t: Task) {
+    if (!t.waiters?.size) return
+    const list = [...t.waiters]
+    t.waiters.clear()
+    for (const fn of list) fn()
+  }
+  private waitForTask(t: Task, ms: number): Promise<void> {
+    if (!['queued', 'running'].includes(t.state) || t.resumeAt) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      let settled = false
+      const wake = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        t.waiters?.delete(wake)
+        resolve()
+      }
+      const timer = setTimeout(wake, ms)
+      timer.unref?.()
+      ;(t.waiters ??= new Set()).add(wake)
+    })
+  }
+  private view(t: Task, full = false, panel = false, sliceArgs: Dict = {}) {
     const { state, created, updated, progress, error, work } = t
     return {
       id: work.id,
@@ -371,7 +410,9 @@ export class Research {
       progress,
       error,
       ...(!t.private && { nav: researchNav(work.op, work.v, t.result) }),
-      ...(full ? { result: t.result } : {}),
+      ...(full
+        ? { result: panel ? t.result : slimReportForAi(work.op, t.result, sliceArgs) }
+        : {}),
     }
   }
   private async job(v: Dict, panel: boolean) {
@@ -379,7 +420,13 @@ export class Research {
     if (!t) {
       const r = await this.quick('report', v)
       requireOK(r, '任务不存在或已过期')
-      return { id: v.id, op: r.op, state: 'done', nav: researchNav(r.op, {}, r), result: r }
+      return {
+        id: v.id,
+        op: r.op,
+        state: 'done',
+        nav: researchNav(r.op, {}, r),
+        result: panel ? r : slimReportForAi(r.op, r, v),
+      }
     }
     requireOK(!t.private || (panel && t.work.account === this.current()), '无法访问任务')
     const action = v.action ?? 'get'
@@ -398,9 +445,9 @@ export class Research {
       this.queue.push(t)
       this.pump()
     } else requireOK(action === 'get', '任务操作无效')
-    if (t.state === 'done' && (v.offset || v.symbolDetail || v.detail))
-      return { ...this.view(t), result: await this.quick('report', v) }
-    return this.view(t, true)
+    if (panel && t.state === 'done' && (v.offset || v.symbolDetail || v.detail))
+      return { ...this.view(t, false, true), result: await this.quick('report', v) }
+    return this.view(t, true, panel, v)
   }
   captureAgain() {
     if (!this.active('capture')) this.schedule('capture', {})
@@ -475,9 +522,18 @@ export class Research {
       return this.quick('report', { lookup: 'score', params: v, offset: v.offset })
     if (op === 'market_score') requireOK(!v.action || v.action === 'run', '评分操作无效')
     requireOK(['market_score', 'market_smc', 'strategy_backtest'].includes(op), '研究操作无效')
-    return this.view(
-      this.schedule(op === 'market_score' ? 'score' : op === 'market_smc' ? 'smc' : 'backtest', v),
+    const { waitMs: rawWaitMs, ...workArgs } = v
+    const task = this.schedule(
+      op === 'market_score' ? 'score' : op === 'market_smc' ? 'smc' : 'backtest',
+      workArgs,
     )
+    const waitNum = !panel && rawWaitMs != null ? Number(rawWaitMs) : 0
+    const effWaitMs =
+      Number.isFinite(waitNum) && waitNum > 0 ? Math.min(15_000, Math.trunc(waitNum)) : 0
+    if (effWaitMs > 0 && (op === 'market_smc' || op === 'market_score')) {
+      await this.waitForTask(task, effWaitMs)
+    }
+    return this.view(task, task.state === 'done', panel, workArgs)
   }
   switchAccount() {
     for (const t of [...this.running, ...this.queue]) if (t.private) this.stop(t)
