@@ -29,6 +29,7 @@ function HookCard({ h, run, stale, manual }: Pick<Props, 'run' | 'stale' | 'manu
           <span className="hookKind">
             {h.kind === 'order' ? '订单' : h.kind === 'price' ? '价格' : h.interval}
           </span>
+          <span className="hookKind">{h.planId ? '管单' : '主哨'}</span>
         </div>
         <span className="hookBadge" data-status={active && manual ? 'paused' : h.status}>
           {label}
@@ -89,6 +90,12 @@ function HookCard({ h, run, stale, manual }: Pick<Props, 'run' | 'stale' | 'manu
             <dd>{h.cooldownSec} 秒</dd>
             <dt>Hook ID</dt>
             <dd>{h.id}</dd>
+            {h.planId && (
+              <>
+                <dt>绑定计划</dt>
+                <dd>{h.planId}</dd>
+              </>
+            )}
             <dt>所属会话</dt>
             <dd>{h.sessionId || '未绑定'}</dd>
           </dl>

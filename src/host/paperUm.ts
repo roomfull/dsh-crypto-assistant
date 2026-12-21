@@ -182,15 +182,7 @@ export class PaperUmGateway implements UmExecutionPort {
     return this.getAccountSnapshot()
   }
 
-  private async symbolRules(sym: string) {
-    const now = Date.now()
-    const cached = this.rulesCache.get(sym)
-    if (cached && cached.until > now) return cached
-    let item: Dict | undefined
-    try {
-      const symbols = await this.feeds.info('um', true)
-      if (Array.isArray(symbols)) item = symbols.find((x) => x.symbol === sym)
-    } catch {}
+  private buildPaperRuleEntry(sym: string, item: Dict | undefined, doneAt: number) {
     const filters: Dict[] = Array.isArray(item?.filters) ? item!.filters : []
     const lot = filters.find((f) => f.filterType === 'LOT_SIZE')
     const priceF = filters.find((f) => f.filterType === 'PRICE_FILTER')
@@ -198,14 +190,36 @@ export class PaperUmGateway implements UmExecutionPort {
     const fallbackStep = sym.startsWith('BTC') || sym.startsWith('ETH') ? '0.001' : '0.01'
     const fallbackTick = sym.startsWith('BTC') ? '0.1' : '0.01'
     const hasAuthenticLot = Number(lot?.stepSize) > 0 && Number(lot?.minQty) > 0
-    const entry = {
-      until: now + (hasAuthenticLot ? 600_000 : 15_000),
+    return {
+      until: doneAt + (hasAuthenticLot ? 1_800_000 : 15_000),
       stepSize: hasAuthenticLot ? String(lot!.stepSize) : String(lot?.stepSize || fallbackStep),
       minQty: hasAuthenticLot ? String(lot!.minQty) : String(lot?.minQty || lot?.stepSize || fallbackStep),
       tickSize: String(priceF?.tickSize || fallbackTick),
       minNotional: Number(notionalF?.notional ?? notionalF?.minNotional ?? 5),
       rulesVerified: hasAuthenticLot,
     }
+  }
+
+  private async symbolRules(sym: string) {
+    const now = Date.now()
+    const cached = this.rulesCache.get(sym)
+    if (cached && cached.until > now) return cached
+    let symbols: Dict[] = []
+    try {
+      const res = await this.feeds.info('um', true)
+      if (Array.isArray(res)) symbols = res
+    } catch {}
+    const doneAt = Date.now()
+    for (const raw of symbols) {
+      const s = typeof raw?.symbol === 'string' ? raw.symbol.trim().toUpperCase() : ''
+      if (!s) continue
+      const parsed = this.buildPaperRuleEntry(s, raw, doneAt)
+      if (parsed.rulesVerified) this.rulesCache.set(s, parsed)
+    }
+    const hit = this.rulesCache.get(sym)
+    if (hit && hit.until > doneAt) return hit
+    const item = symbols.find((x) => x.symbol === sym)
+    const entry = this.buildPaperRuleEntry(sym, item, doneAt)
     this.rulesCache.set(sym, entry)
     return entry
   }
@@ -214,12 +228,14 @@ export class PaperUmGateway implements UmExecutionPort {
     const sym = symbol.trim().toUpperCase()
     if (this.quoteOverride) return await this.quoteOverride(sym)
     await this.feeds.start('um').catch(() => {})
-    const [rules, bookTick] = await Promise.all([
-      this.symbolRules(sym),
-      this.feeds
-        .get('https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=' + encodeURIComponent(sym), 1500, true)
-        .catch(() => null),
-    ])
+    const rules = await this.symbolRules(sym)
+    const liveBbo = this.feeds.micro?.peekBbo?.('um', sym, 10_000) ?? this.feeds.peekTapeBook?.('um', sym)
+    const bookTick =
+      liveBbo && Number(liveBbo.bidPrice) > 0 && Number(liveBbo.askPrice) >= Number(liveBbo.bidPrice)
+        ? { bidPrice: liveBbo.bidPrice, askPrice: liveBbo.askPrice, time: (liveBbo as any).ts ?? Date.now() }
+        : await this.feeds
+            .get('https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=' + encodeURIComponent(sym), 1500, true)
+            .catch(() => null)
     const ticker = this.feeds.item('um', sym)
     const mark = this.feeds.currentMark(sym)
     const markPrice = Number(mark?.markPrice ?? ticker?.price ?? bookTick?.bidPrice ?? 0)
@@ -471,6 +487,8 @@ export class PaperUmGateway implements UmExecutionPort {
       side: order.side,
       positionSide: order.positionSide,
       orderType: order.type,
+      ...(order.timeInForce ? { timeInForce: order.timeInForce } : {}),
+      ...(typeof order.isMaker === 'boolean' ? { isMaker: order.isMaker } : {}),
       status,
       origQty: order.origQty,
       executedQty: order.executedQty,
@@ -609,6 +627,7 @@ export class PaperUmGateway implements UmExecutionPort {
       if (new Decimal(order.executedQty).lte(0)) order.executedQty = qty.toFixed()
       order.avgPrice = String(fillPrice)
       order.status = 'FILLED'
+      order.isMaker = isMaker
       order.updateTime = now
       order.feeUsdt = new Decimal(order.feeUsdt || '0').plus(fee).toFixed(6)
       order.realizedPnl = new Decimal(order.realizedPnl || '0').plus(realized).toFixed(6)
@@ -693,6 +712,7 @@ export class PaperUmGateway implements UmExecutionPort {
       side: req.side,
       positionSide: 'BOTH',
       type: req.type,
+      ...(req.timeInForce ? { timeInForce: req.timeInForce } : {}),
       status: 'NEW',
       origQty: req.quantity,
       executedQty: '0',
@@ -798,6 +818,7 @@ export class PaperUmGateway implements UmExecutionPort {
     type: 'MARKET' | 'LIMIT'
     quantity: string
     price?: string
+    timeInForce?: 'GTC' | 'IOC' | 'FOK' | 'GTX'
     clientOrderId: string
   }): Promise<UmOrder> {
     const startEpoch = this.resetEpoch
@@ -814,6 +835,7 @@ export class PaperUmGateway implements UmExecutionPort {
       side: req.side,
       positionSide: 'BOTH',
       type: req.type,
+      ...(req.timeInForce ? { timeInForce: req.timeInForce } : {}),
       status: 'NEW',
       origQty: req.quantity,
       executedQty: '0',
@@ -831,6 +853,20 @@ export class PaperUmGateway implements UmExecutionPort {
       const limitPx = Number(req.price)
       check(Number.isFinite(limitPx) && limitPx > 0, '限价平仓价格无效')
       const crosses = req.side === 'BUY' ? (quote.askPrice || quote.markPrice) <= limitPx : (quote.bidPrice || quote.markPrice) >= limitPx
+      if (crosses && req.timeInForce === 'GTX') {
+        throw new ExchangeError(
+          '-5022',
+          'Due to the order could not be executed as maker, the Post Only order will be rejected.',
+          true,
+        )
+      }
+      if (!crosses && (req.timeInForce === 'IOC' || req.timeInForce === 'FOK')) {
+        order.status = 'EXPIRED'
+        order.executedQty = '0'
+        this.saveOrder(order)
+        this.emit(order, 'EXPIRED', '0', '0')
+        return order
+      }
       if (crosses) {
         const fillPx = req.side === 'BUY' ? Math.min(limitPx, quote.askPrice || limitPx) : Math.max(limitPx, quote.bidPrice || limitPx)
         this.applyFill(order, fillPx, false)

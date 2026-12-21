@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, appendFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { Store } from './store'
 import type { Dict } from '../shared/model'
@@ -79,6 +79,14 @@ export function formatPlanRowForMirror(r: any): Dict {
     closedDay: String(r.closedDay ?? r.closed_day ?? ''),
     closedAt: (r.closedAt ?? r.closed_at) != null ? Number(r.closedAt ?? r.closed_at) : null,
     lastError: String(r.lastError ?? r.last_error ?? ''),
+    ...(() => {
+      const ep = safeJsonParse(r.execPolicy ?? r.exec_policy)
+      return Object.keys(ep).length > 0 ? { execPolicy: ep } : {}
+    })(),
+    ...(() => {
+      const tm = safeJsonParse(r.tcaMetrics ?? r.tca_metrics)
+      return Object.keys(tm).length > 0 ? { tcaMetrics: tm } : {}
+    })(),
     createdAt: Number(r.createdAt ?? r.created_at ?? 0),
     updatedAt: Number(r.updatedAt ?? r.updated_at ?? 0),
   }
@@ -137,10 +145,67 @@ export function formatWakeupRowForMirror(r: any): Dict {
 }
 
 export class WorkspaceMirror {
+  private lastPolicySig = ''
+  private lastPolicyConfigUpdatedAt = 0
+
   constructor(
     private readonly store: Store,
     private readonly getWorkspacePath: () => string,
   ) {}
+
+  /**
+   * Atomically mirrors sanitized runtime whitelist & execution mode into `<workspacePath>/intel/.runtime_policy.json`
+   * so Global Strategist (`cognition/bridge.py previous` / `publish`) can avoid assigning `PRIMARY` to excluded symbols.
+   * Never writes UID, balances, positions, or credentials; skips unbound workspaces or directories without `intel/`.
+   */
+  syncRuntimePolicy(
+    cfg: { mode: string; paused: boolean; symbolWhitelist: string[] },
+    now = Date.now(),
+  ): boolean {
+    const root = this.rootDir()
+    if (!root) return false
+    const intelDir = join(root, 'intel')
+    try {
+      if (!existsSync(intelDir) || lstatSync(intelDir).isSymbolicLink()) return false
+      const destPath = join(intelDir, '.runtime_policy.json')
+      if (existsSync(destPath) && lstatSync(destPath).isSymbolicLink()) return false
+      const wl = Array.isArray(cfg.symbolWhitelist)
+        ? cfg.symbolWhitelist.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
+        : []
+      const mode = cfg.mode === 'live' || cfg.mode === 'paper' ? cfg.mode : 'manual'
+      const paused = Boolean(cfg.paused)
+      const sig = JSON.stringify({ root, mode, paused, wl })
+      if (sig !== this.lastPolicySig || this.lastPolicyConfigUpdatedAt <= 0) {
+        this.lastPolicySig = sig
+        this.lastPolicyConfigUpdatedAt = now
+      }
+      const payload = {
+        schemaVersion: 1,
+        mode,
+        paused,
+        rawWhitelistCount: wl.length,
+        symbolWhitelist: wl,
+        configUpdatedAt: this.lastPolicyConfigUpdatedAt,
+        heartbeatAt: now,
+      }
+      const tmpPath = join(
+        intelDir,
+        `.tmp-runtime-policy-${process.pid}-${now}-${Math.random().toString(36).slice(2, 8)}`,
+      )
+      try {
+        writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 })
+        renameSync(tmpPath, destPath)
+        return true
+      } catch {
+        try {
+          if (existsSync(tmpPath)) unlinkSync(tmpPath)
+        } catch {}
+        return false
+      }
+    } catch {
+      return false
+    }
+  }
 
   private rootDir(): string | null {
     const raw = this.getWorkspacePath()?.trim()

@@ -320,6 +320,10 @@ function Alerts({ m, s, run, status, statusError, go }: Context) {
                 {p.takeProfitPrice ? ` · 止盈 ${p.takeProfitPrice}` : ''} · MFE {fmt(p.mfeUsdt, 2)} / MAE{' '}
                 {fmt(p.maeUsdt, 2)}
               </small>
+              <small>
+                盯盘专员 {p.managerSessionId ? `已就位 (${String(p.managerSessionId).slice(0, 8)})` : '待触发/自检'} · 管单哨兵{' '}
+                {Number(p.activeHookCount ?? 0)} 个
+              </small>
               {p.lastError && <small className="warn">{p.lastError}</small>}
               <div className="row">
                 {Number(p.filledQty) > Number(p.closedQty) ? (

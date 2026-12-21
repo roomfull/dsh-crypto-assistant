@@ -20,6 +20,17 @@ export type UmPosition = {
   maeUsdt?: number
 }
 
+export type UmOrderTradeFill = {
+  tradeId: string
+  qty: string
+  price: string
+  quoteQty: string
+  realizedPnl: string
+  feeUsdt: string
+  hasExplicitPnl?: boolean
+  isMaker?: boolean
+}
+
 export type UmOrder = {
   symbol: string
   orderId: string
@@ -28,6 +39,8 @@ export type UmOrder = {
   side: 'BUY' | 'SELL'
   positionSide: 'BOTH' | 'LONG' | 'SHORT'
   type: string
+  timeInForce?: string
+  isMaker?: boolean
   status: 'NEW' | 'PARTIALLY_FILLED' | 'FILLED' | 'CANCELED' | 'EXPIRED' | string
   origQty: string
   executedQty: string
@@ -36,8 +49,10 @@ export type UmOrder = {
   stopPrice: string
   reduceOnly: boolean
   updateTime: number
+  cumQuote?: string
   feeUsdt?: string
   realizedPnl?: string
+  fills?: UmOrderTradeFill[]
   posMfeUsdt?: number
   posMaeUsdt?: number
 }
@@ -52,6 +67,8 @@ export type UmOrderEvent = {
   side: 'BUY' | 'SELL'
   positionSide: 'BOTH' | 'LONG' | 'SHORT'
   orderType: string
+  timeInForce?: string
+  isMaker?: boolean
   status:
     | 'NEW'
     | 'PARTIALLY_FILLED'
@@ -73,6 +90,10 @@ export type UmOrderEvent = {
   eventTime: number
   tradeId?: string
   executionType?: string
+  lastFilledQty?: string
+  lastFilledPrice?: string
+  cumQuote?: string
+  hasExplicitPnl?: boolean
   posMfeUsdt?: number
   posMaeUsdt?: number
 }
@@ -170,6 +191,7 @@ export interface UmExecutionPort {
     type: 'MARKET' | 'LIMIT'
     quantity: string
     price?: string
+    timeInForce?: 'GTC' | 'IOC' | 'FOK' | 'GTX'
     clientOrderId: string
   }): Promise<UmOrder>
   queryOrder(req: {
@@ -264,6 +286,8 @@ export class LiveUmGateway implements UmExecutionPort {
       rulesVerified?: boolean
     }
   >()
+  private feedsRulesFlight: Promise<Dict[]> | null = null
+  private mcpRulesFlight: Promise<Dict[]> | null = null
   private incomeFlights = new Map<string, { task: Promise<number>; timeout: number }>()
   private incomeCache: { key: string; until: number; value: number } | null = null
   private posModeCache: { uid: string; hedgeMode: boolean; until: number } | null = null
@@ -447,18 +471,7 @@ export class LiveUmGateway implements UmExecutionPort {
     return 'live:uid:' + (uid || this.risk.config.boundLiveUid || 'unbound')
   }
 
-  private async symbolRules(sym: string) {
-    const now = Date.now()
-    const cached = this.rulesCache.get(sym)
-    if (cached && cached.until > now) return cached
-    let symbols: Dict[] = []
-    try {
-      const info = await this.api.read('futures_usds.exchangeInformation', {})
-      symbols = Array.isArray(info?.symbols) ? info.symbols : []
-    } catch {
-      symbols = await this.feeds.info('um', true).catch(() => [])
-    }
-    const item = symbols.find((x) => x.symbol === sym)
+  private buildSymbolRuleEntry(sym: string, item: Dict | undefined, doneAt: number) {
     const filters: Dict[] = Array.isArray(item?.filters) ? item!.filters : []
     const lot = filters.find((f) => f.filterType === 'LOT_SIZE')
     const priceF = filters.find((f) => f.filterType === 'PRICE_FILTER')
@@ -466,8 +479,8 @@ export class LiveUmGateway implements UmExecutionPort {
     const hasAuthenticLot = Number(lot?.stepSize) > 0 && Number(lot?.minQty) > 0
     const quoteAsset = inferUmMarginAsset(sym, item?.quoteAsset)
     const marginAsset = inferUmMarginAsset(sym, item?.marginAsset ?? item?.quoteAsset)
-    const entry = {
-      until: now + (hasAuthenticLot ? 600_000 : 5_000),
+    return {
+      until: doneAt + (hasAuthenticLot ? 1_800_000 : 5_000),
       quoteAsset,
       marginAsset,
       stepSize: hasAuthenticLot ? String(lot!.stepSize) : String(lot?.stepSize || '0.001'),
@@ -476,6 +489,72 @@ export class LiveUmGateway implements UmExecutionPort {
       minNotional: Number(notionalF?.notional ?? notionalF?.minNotional ?? 5),
       rulesVerified: hasAuthenticLot,
     }
+  }
+
+  private cacheAuthenticSymbolRules(symbols: Dict[], doneAt: number) {
+    for (const raw of symbols) {
+      const s = typeof raw?.symbol === 'string' ? raw.symbol.trim().toUpperCase() : ''
+      if (!s) continue
+      const entry = this.buildSymbolRuleEntry(s, raw, doneAt)
+      if (entry.rulesVerified) this.rulesCache.set(s, entry)
+    }
+  }
+
+  private async symbolRules(sym: string) {
+    const now = Date.now()
+    const cached = this.rulesCache.get(sym)
+    if (cached && cached.until > now) return cached
+    const staleVerified = cached?.rulesVerified ? cached : undefined
+
+    if (!this.feedsRulesFlight) {
+      const task = this.feeds
+        .info('um', true)
+        .then((res) => (Array.isArray(res) ? res : []))
+        .catch(() => [] as Dict[])
+        .finally(() => {
+          if (this.feedsRulesFlight === task) this.feedsRulesFlight = null
+        })
+      this.feedsRulesFlight = task
+    }
+    const feedSymbols = await this.feedsRulesFlight
+    if (feedSymbols.length > 0) {
+      const feedDoneAt = Date.now()
+      this.cacheAuthenticSymbolRules(feedSymbols, feedDoneAt)
+      const hit = this.rulesCache.get(sym)
+      if (hit && hit.until > feedDoneAt) return hit
+    }
+
+    if (!this.mcpRulesFlight) {
+      const task = this.api
+        .read('futures_usds.exchangeInformation', {}, 6_000)
+        .then((info) => (Array.isArray(info?.symbols) ? (info.symbols as Dict[]) : []))
+        .finally(() => {
+          if (this.mcpRulesFlight === task) this.mcpRulesFlight = null
+        })
+      this.mcpRulesFlight = task
+    }
+    let mcpSymbols: Dict[] = []
+    try {
+      mcpSymbols = await this.mcpRulesFlight
+    } catch {
+      mcpSymbols = []
+    }
+
+    const doneAt = Date.now()
+    if (mcpSymbols.length > 0) {
+      this.cacheAuthenticSymbolRules(mcpSymbols, doneAt)
+      const hit = this.rulesCache.get(sym)
+      if (hit && hit.until > doneAt) return hit
+    }
+
+    if (staleVerified) {
+      const refreshed = { ...staleVerified, until: doneAt + 60_000 }
+      this.rulesCache.set(sym, refreshed)
+      return refreshed
+    }
+
+    const item = mcpSymbols.find((x) => x?.symbol === sym) ?? feedSymbols.find((x) => x?.symbol === sym)
+    const entry = this.buildSymbolRuleEntry(sym, item, doneAt)
     this.rulesCache.set(sym, entry)
     return entry
   }
@@ -488,10 +567,10 @@ export class LiveUmGateway implements UmExecutionPort {
   async getMarketQuote(symbol: string): Promise<UmMarketQuote> {
     this.assertAuthorized(false)
     const sym = symbol.trim().toUpperCase()
-    const now = Date.now()
     void this.feeds.start('um').catch(() => {})
-    const liveMark = this.feeds.currentMark(sym)
-    const freshLiveMark = liveMark && Number(liveMark.time) > 0 && Math.abs(now - Number(liveMark.time)) < 8_000 ? liveMark : null
+
+    // Resolve static contract rules BEFORE sampling live orderbook & markPrice so metadata fetches never age quoteTs.
+    const rules = await this.symbolRules(sym)
 
     const fetchBook = async (): Promise<{ bidPrice: number; askPrice: number; time: number }> => {
       if (this.api.catalog.entries.has('futures_usds.symbolOrderBookTicker')) {
@@ -517,8 +596,12 @@ export class LiveUmGateway implements UmExecutionPort {
       throw Error(`MCP 目录缺少 ${sym} 盘口查询工具`)
     }
 
-    const [rules, book, markResp] = await Promise.all([
-      this.symbolRules(sym),
+    const quoteStart = Date.now()
+    const liveMark = this.feeds.currentMark(sym)
+    const freshLiveMark =
+      liveMark && Number(liveMark.time) > 0 && Math.abs(quoteStart - Number(liveMark.time)) < 3_500 ? liveMark : null
+
+    const [book, markResp] = await Promise.all([
       fetchBook(),
       freshLiveMark
         ? Promise.resolve(freshLiveMark)
@@ -526,7 +609,17 @@ export class LiveUmGateway implements UmExecutionPort {
     ])
 
     const ticker = this.feeds.item('um', sym)
-    const markItem = Array.isArray(markResp) ? markResp.find((x) => x.symbol === sym) : markResp
+    const rawMarkItem = Array.isArray(markResp) ? markResp.find((x) => x.symbol === sym) : markResp
+    const rawMarkTs = Number(rawMarkItem?.time ?? rawMarkItem?.E ?? 0)
+    const postBookLiveMark = this.feeds.currentMark(sym)
+    const markItem =
+      rawMarkTs > 0 &&
+      postBookLiveMark &&
+      Number(postBookLiveMark.markPrice) > 0 &&
+      Number(postBookLiveMark.time) > rawMarkTs &&
+      Math.abs(Date.now() - Number(postBookLiveMark.time)) < 3_500
+        ? postBookLiveMark
+        : rawMarkItem
     const markPrice = Number(markItem?.markPrice ?? 0)
     check(markPrice > 0, `无法获取 ${sym} 实时标记价`)
     const bidPrice = book.bidPrice
@@ -562,6 +655,18 @@ export class LiveUmGateway implements UmExecutionPort {
 
   private normalizeOrder(r: Dict, isAlgo = false): UmOrder {
     const algo = isAlgo || r.algoId != null || r.clientAlgoId != null
+    const executedQty = String(algo ? (r.actualQty ?? r.executedQty ?? '0') : (r.executedQty ?? r.cumQty ?? '0'))
+    let avgPrice = String(algo ? (r.actualPrice ?? r.avgPrice ?? '0') : (r.avgPrice ?? '0'))
+    const cumQuoteRaw = r.cumQuote != null ? String(r.cumQuote) : undefined
+    if (!(Number(avgPrice) > 0) && Number(executedQty) > 0 && cumQuoteRaw != null && Number(cumQuoteRaw) > 0) {
+      try {
+        const execDec = new Decimal(executedQty)
+        const quoteDec = new Decimal(cumQuoteRaw)
+        if (execDec.gt(0) && quoteDec.gt(0)) {
+          avgPrice = quoteDec.div(execDec).toFixed(8)
+        }
+      } catch {}
+    }
     return {
       symbol: String(r.symbol || ''),
       orderId: String(algo ? (r.algoId ?? r.orderId ?? '') : (r.orderId ?? '')),
@@ -572,10 +677,12 @@ export class LiveUmGateway implements UmExecutionPort {
         ? String(r.positionSide).toUpperCase()
         : 'BOTH') as 'BOTH' | 'LONG' | 'SHORT',
       type: String(r.type ?? r.orderType ?? ''),
+      ...(r.timeInForce != null ? { timeInForce: String(r.timeInForce).toUpperCase() } : {}),
+      ...(typeof r.isMaker === 'boolean' ? { isMaker: r.isMaker } : {}),
       status: String(r.algoStatus ?? r.status ?? r.orderStatus ?? 'NEW').toUpperCase(),
       origQty: String(r.quantity ?? r.origQty ?? '0'),
-      executedQty: String(algo ? (r.actualQty ?? r.executedQty ?? '0') : (r.executedQty ?? '0')),
-      avgPrice: String(algo ? (r.actualPrice ?? r.avgPrice ?? '0') : (r.avgPrice ?? '0')),
+      executedQty,
+      avgPrice,
       price: String(r.price ?? '0'),
       stopPrice: String(r.triggerPrice ?? r.stopPrice ?? '0'),
       reduceOnly:
@@ -584,8 +691,10 @@ export class LiveUmGateway implements UmExecutionPort {
         r.closePosition === true ||
         String(r.closePosition).toLowerCase() === 'true',
       updateTime: Number(r.updateTime ?? r.bookTime ?? r.time ?? Date.now()),
+      ...(cumQuoteRaw != null && Number(cumQuoteRaw) > 0 ? { cumQuote: cumQuoteRaw } : {}),
       ...(r.feeUsdt != null ? { feeUsdt: String(r.feeUsdt) } : {}),
       ...(r.realizedPnl != null ? { realizedPnl: String(r.realizedPnl) } : {}),
+      ...(Array.isArray(r.fills) ? { fills: r.fills as UmOrderTradeFill[] } : {}),
     }
   }
 
@@ -1013,6 +1122,115 @@ export class LiveUmGateway implements UmExecutionPort {
     return verified
   }
 
+  private async hydrateFilledOrderMetrics(symbol: string, ord: UmOrder): Promise<UmOrder> {
+    if (!(Number(ord.executedQty) > 0) || Number(ord.avgPrice) > 0) return ord
+    const sym = symbol.trim().toUpperCase()
+    const isRateLimited = () => Boolean((this.api as any).isRateLimited?.(Date.now(), 'futures_usds'))
+    let cur = ord
+
+    const reqExec = Decimal.max(0, new Decimal(cur.executedQty || '0'))
+
+    if (
+      cur.orderId &&
+      /^\d+$/.test(cur.orderId) &&
+      this.api.catalog.entries.has('futures_usds.accountTradeList') &&
+      !isRateLimited()
+    ) {
+      try {
+        const raw = await this.api.read(
+          'futures_usds.accountTradeList',
+          { symbol: sym, orderId: Number(cur.orderId), limit: 1000 },
+          3500,
+        )
+        const list = (Array.isArray(raw) ? raw : rows(raw, ['trades', 'rows', 'data'])).filter(
+          (t) => String(t?.orderId ?? '') === cur.orderId,
+        )
+        if (list.length > 0) {
+          let bnbUsd = 0
+          if (list.some((t) => String(t?.commissionAsset || '').trim().toUpperCase() === 'BNB')) {
+            bnbUsd = await this.resolveAssetUsdPrice('BNB').catch(() => 0)
+          }
+          const seenIds = new Set<string>()
+          let totQty = new Decimal(0)
+          let totQuote = new Decimal(0)
+          let totPnl = new Decimal(0)
+          let totFee = new Decimal(0)
+          const fills: UmOrderTradeFill[] = []
+          for (const item of list) {
+            const tid = String(item?.id ?? item?.tradeId ?? '').trim()
+            if (tid) {
+              if (seenIds.has(tid)) continue
+              seenIds.add(tid)
+            }
+            const q = new Decimal(String(item?.qty ?? '0'))
+            const px = new Decimal(String(item?.price ?? '0'))
+            if (!q.isFinite() || q.lte(0) || !px.isFinite() || px.lte(0)) continue
+            const rawQuote = Number(item?.quoteQty) > 0 ? new Decimal(String(item.quoteQty)) : px.mul(q)
+            const rp = new Decimal(String(item?.realizedPnl ?? '0'))
+            const feeStr = resolveOrderCommissionUsdt(
+              item?.commission,
+              item?.commissionAsset,
+              (asset) => (asset === 'BNB' ? bnbUsd : 0),
+            )
+            const feeDec = new Decimal(feeStr || '0')
+            totQty = totQty.plus(q)
+            totQuote = totQuote.plus(rawQuote)
+            if (rp.isFinite()) totPnl = totPnl.plus(rp)
+            if (feeDec.isFinite()) totFee = totFee.plus(feeDec)
+            if (tid) {
+              fills.push({
+                tradeId: tid,
+                qty: q.toFixed(),
+                price: px.toFixed(),
+                quoteQty: rawQuote.toFixed(8),
+                realizedPnl: rp.isFinite() ? rp.toFixed(8) : '0',
+                feeUsdt: feeDec.isFinite() ? feeDec.toFixed(8) : '0',
+                ...(item?.realizedPnl != null ? { hasExplicitPnl: true } : {}),
+                ...(typeof item?.maker === 'boolean' ? { isMaker: item.maker } : {}),
+              })
+            }
+          }
+          // Strictly require complete trade-slice coverage (`totQty >= cur.executedQty`) before adopting `totQuote`;
+          // otherwise (>1000 micro-fills truncated or transient trade-indexer lag) fall through to order-level `queryOrder` or WS self-heal!
+          if (totQty.gt(0) && totQuote.gt(0) && totQty.gte(reqExec)) {
+            cur = {
+              ...cur,
+              executedQty: totQty.toFixed(),
+              avgPrice: totQuote.div(totQty).toFixed(8),
+              cumQuote: totQuote.toFixed(8),
+              realizedPnl: totPnl.toFixed(8),
+              feeUsdt: totFee.toFixed(8),
+              ...(fills.length > 0 ? { fills } : {}),
+            }
+          }
+        }
+      } catch {}
+    }
+
+    if (!(Number(cur.avgPrice) > 0) && !isRateLimited()) {
+      try {
+        const q = await this.queryOrder({
+          symbol: sym,
+          orderId: cur.orderId || undefined,
+          clientOrderId: cur.clientOrderId || undefined,
+          isAlgo: cur.isAlgo,
+        })
+        const qExec = q ? Decimal.max(0, new Decimal(q.executedQty || '0')) : new Decimal(0)
+        if (q && Number(q.avgPrice) > 0 && qExec.gte(reqExec)) {
+          cur = {
+            ...cur,
+            status: q.status || cur.status,
+            executedQty: qExec.toFixed(),
+            avgPrice: q.avgPrice,
+            ...(q.cumQuote ? { cumQuote: q.cumQuote } : {}),
+          }
+        }
+      } catch {}
+    }
+
+    return cur
+  }
+
   async placeEntryOrder(req: {
     symbol: string
     side: 'BUY' | 'SELL'
@@ -1040,7 +1258,18 @@ export class LiveUmGateway implements UmExecutionPort {
     }
     const ack = await this.api.invoke('futures_usds.newOrder', args, { account, autonomous: true })
     this.invalidateIncomeCache([req.symbol])
-    return this.normalizeOrder({ ...args, ...ack, clientOrderId: ack?.clientOrderId ?? req.clientOrderId }, false)
+    const normalized = this.normalizeOrder(
+      {
+        ...args,
+        ...ack,
+        clientOrderId: ack?.clientOrderId ?? req.clientOrderId,
+        ...(Number(ack?.executedQty) > 0 && String(args.timeInForce || '').toUpperCase() !== 'GTX'
+          ? { isMaker: false }
+          : {}),
+      },
+      false,
+    )
+    return this.hydrateFilledOrderMetrics(req.symbol, normalized)
   }
 
   async placeProtectionOrder(req: {
@@ -1086,6 +1315,7 @@ export class LiveUmGateway implements UmExecutionPort {
     type: 'MARKET' | 'LIMIT'
     quantity: string
     price?: string
+    timeInForce?: 'GTC' | 'IOC' | 'FOK' | 'GTX'
     clientOrderId: string
   }): Promise<UmOrder> {
     const { account } = this.assertAuthorized(false)
@@ -1102,11 +1332,22 @@ export class LiveUmGateway implements UmExecutionPort {
     if (req.type === 'LIMIT') {
       check(req.price != null && Number(req.price) > 0, '限价平仓缺少有效价格')
       args.price = Number(req.price)
-      args.timeInForce = 'GTC'
+      args.timeInForce = req.timeInForce || 'GTC'
     }
     const ack = await this.api.invoke('futures_usds.newOrder', args, { account, autonomous: true })
     this.invalidateIncomeCache([req.symbol])
-    return this.normalizeOrder({ ...args, ...ack, clientOrderId: ack?.clientOrderId ?? req.clientOrderId }, false)
+    const normalized = this.normalizeOrder(
+      {
+        ...args,
+        ...ack,
+        clientOrderId: ack?.clientOrderId ?? req.clientOrderId,
+        ...(Number(ack?.executedQty) > 0 && String(args.timeInForce || '').toUpperCase() !== 'GTX'
+          ? { isMaker: false }
+          : {}),
+      },
+      false,
+    )
+    return this.hydrateFilledOrderMetrics(req.symbol, normalized)
   }
 
   async queryOrder(req: {

@@ -92,7 +92,7 @@ export function parseUmStreamOrderEvent(
       status: String(o.X || 'NEW').toUpperCase() as UmOrderEvent['status'],
       origQty: String(o.q ?? '0'),
       executedQty: String(o.z ?? o.l ?? '0'),
-      avgPrice: String(o.ap ?? o.L ?? '0'),
+      avgPrice: Number(o.ap) > 0 ? String(o.ap) : String(o.L ?? '0'),
       price: String(o.p ?? '0'),
       stopPrice: String(o.sp ?? '0'),
       reduceOnly: Boolean(o.R),
@@ -101,6 +101,11 @@ export function parseUmStreamOrderEvent(
       eventTime: Number(e.T ?? e.E ?? Date.now()),
       ...(o.t != null && Number(o.t) > 0 ? { tradeId: String(o.t) } : {}),
       ...(o.x != null ? { executionType: String(o.x) } : {}),
+      ...(o.l != null && Number(o.l) > 0 ? { lastFilledQty: String(o.l) } : {}),
+      ...(o.L != null && Number(o.L) > 0 ? { lastFilledPrice: String(o.L) } : {}),
+      ...(o.rp != null ? { hasExplicitPnl: true } : {}),
+      ...(o.f != null ? { timeInForce: String(o.f).toUpperCase() } : {}),
+      ...(typeof o.m === 'boolean' ? { isMaker: o.m } : {}),
     }
   }
   if (e.e === 'ALGO_UPDATE' && e.o && typeof e.o === 'object') {
@@ -118,12 +123,13 @@ export function parseUmStreamOrderEvent(
       status: String(o.X || 'NEW').toUpperCase() as UmOrderEvent['status'],
       origQty: String(o.q ?? '0'),
       executedQty: String(o.aq ?? (o.X === 'FILLED' ? (o.q ?? '0') : '0')),
-      avgPrice: String(o.ap ?? o.tp ?? '0'),
+      avgPrice: Number(o.ap) > 0 ? String(o.ap) : '0',
       price: String(o.p ?? '0'),
       stopPrice: String(o.tp ?? '0'),
       reduceOnly: Boolean(o.R ?? true),
       realizedPnl: '0',
       feeUsdt: '0',
+      isMaker: false,
       eventTime: Number(e.T ?? e.E ?? Date.now()),
     }
   }

@@ -5,13 +5,30 @@ import { displayRules, readRules, type Gateway } from '../host/rules'
 import WebSocket from 'ws'
 import { market, period, symbol, pct, msg, type Market, type Ticker, type Dict } from '../shared/model'
 import { parseBars, type Bar } from './analysis'
+import { MicrostructureEngine } from './microstructure'
 import type { Store } from '../host/store'
 
 export const spotBase = 'https://data-api.binance.vision',
   umBase = 'https://fapi.binance.com'
-const spotFallbackBases = ['https://api1.binance.com', 'https://api3.binance.com']
+const spotFallbackBases = ['https://api1.binance.com', 'https://api3.binance.com', 'https://api4.binance.com']
 const roots = { spot: spotBase + '/api/v3', um: umBase + '/fapi/v1' }
 const minute = 60000
+
+export function slimPublicRestUrl(target: string): string {
+  if (target.endsWith('/api/v3/exchangeInfo')) {
+    return `${target}?symbolStatus=TRADING&showPermissionSets=false`
+  }
+  if (target.endsWith('/api/v3/ticker/24hr')) {
+    return `${target}?symbolStatus=TRADING`
+  }
+  return target
+}
+
+export function publicRestTimeoutMs(target: string, isPrimary: boolean): number {
+  const isBulkTable = /\/(?:api\/v3|fapi\/v1|dapi\/v1)\/(?:exchangeInfo|ticker\/24hr)$/.test(target)
+  if (isBulkTable) return isPrimary ? 8000 : 4000
+  return isPrimary ? 5000 : 3500
+}
 
 export function responseError(code: number) {
   return code === 451
@@ -46,8 +63,9 @@ export async function http(url: string, limits?: RequestLimits) {
   let first: unknown
   for (const target of targets) {
     limits?.before(target)
+    const wireUrl = slimPublicRestUrl(target)
     try {
-      return await fetchJsonOnce(target, target === url ? 8000 : 6000)
+      return await fetchJsonOnce(wireUrl, publicRestTimeoutMs(target, target === url))
     } catch (e: any) {
       if (detectLimit(e) || e.status < 500 || e.code < 0) throw e
       first ??= e
@@ -212,6 +230,18 @@ export class Feeds {
   private oiFullDemandUntil = 0
   private oiQueueFullMode = false
   private priorityUmSymbolsProvider?: () => Iterable<string>
+  private priorityMicroUniverse = ''
+  private priorityMicroSockets: Socket[] = []
+  readonly micro = new MicrostructureEngine()
+  onRealtimeTick?: (ev: {
+    market: Market
+    symbol: string
+    markPrice?: number
+    lastPrice?: number
+    bidPrice?: number
+    askPrice?: number
+    ts: number
+  }) => void
   readonly errors = { spot: '', um: '' }
   constructor(
     private store: Store,
@@ -231,7 +261,7 @@ export class Feeds {
     }
     if (background) {
       const block = this.bgBlocked.get(host)
-      if (block && block.until > now) throw Error(block.reason)
+      if (block && block.until > now) throw Object.assign(Error(block.reason), { status: 451 })
     }
     const read = async () => {
       if (this.getData === http) return http(url, limits)
@@ -336,6 +366,88 @@ export class Feeds {
       ts,
     })
   }
+  private emitRealtimeTick(
+    m: Market,
+    sym: string,
+    patch: { markPrice?: number; lastPrice?: number; bidPrice?: number; askPrice?: number; ts?: number },
+  ) {
+    if (!this.onRealtimeTick) return
+    const bbo = this.micro.peekBbo(m, sym, 10_000)
+    const mk = m === 'um' ? Number(this.marks.get(sym)?.markPrice ?? 0) : 0
+    const tk = Number(this.tick[m].get(sym)?.price ?? 0)
+    try {
+      this.onRealtimeTick({
+        market: m,
+        symbol: sym,
+        markPrice: patch.markPrice ?? (mk > 0 ? mk : undefined),
+        lastPrice: patch.lastPrice ?? (tk > 0 ? tk : undefined),
+        bidPrice: patch.bidPrice ?? bbo?.bidPrice,
+        askPrice: patch.askPrice ?? bbo?.askPrice,
+        ts: patch.ts || Date.now(),
+      })
+    } catch {}
+  }
+  private syncPriorityMicroStreams() {
+    if (this.done || !this.started.um) return
+    const fav = this.store.get<string[]>('watch', ['spot:BTCUSDT', 'spot:ETHUSDT', 'um:BTCUSDT', 'um:ETHUSDT'])
+    const syms = [...this.collectPriorityUmSymbols(fav)]
+      .filter((s) => !this.eligible.um || this.eligible.um.has(s))
+      .sort()
+      .slice(0, 16)
+    const sig = syms.join(',')
+    if (!syms.length || sig === this.priorityMicroUniverse) return
+    this.priorityMicroUniverse = sig
+    for (const s of this.priorityMicroSockets.splice(0)) s.close()
+    // Binance fstream splits orderbook (@bookTicker/@depth20) onto /public/ws and trades (@aggTrade) onto /market/ws
+    this.priorityMicroSockets.push(
+      new Socket(
+        this.base('um', 'public'),
+        syms.flatMap((s) => {
+          const low = s.toLowerCase()
+          return [low + '@bookTicker', low + '@depth20@500ms']
+        }),
+        (e) => {
+          const sym = String(e?.s || '').toUpperCase()
+          if (!sym) return
+          const ts = Number(e.T || e.E || Date.now())
+          const bids = e.bids ?? (Array.isArray(e.b) ? e.b : null)
+          const asks = e.asks ?? (Array.isArray(e.a) ? e.a : null)
+          if (Array.isArray(bids) && bids.length && Array.isArray(asks) && asks.length) {
+            this.micro.onDepth('um', sym, bids, asks, ts)
+            const b0 = Number(bids[0]?.[0]),
+              a0 = Number(asks[0]?.[0])
+            if (b0 > 0 && a0 >= b0) {
+              this.emitRealtimeTick('um', sym, { bidPrice: b0, askPrice: a0, ts })
+            }
+            return
+          }
+          const bp = Number(e.b),
+            bq = Number(e.B),
+            ap = Number(e.a),
+            aq = Number(e.A)
+          if (bp > 0 && ap >= bp) {
+            this.micro.onBookTicker('um', sym, bp, bq, ap, aq, ts)
+            this.emitRealtimeTick('um', sym, { bidPrice: bp, askPrice: ap, ts })
+          }
+        },
+      ),
+      new Socket(
+        this.base('um', 'market'),
+        syms.map((s) => s.toLowerCase() + '@aggTrade'),
+        (e) => {
+          const sym = String(e?.s || '').toUpperCase()
+          if (!sym || e?.e !== 'aggTrade') return
+          const px = Number(e.p),
+            qty = Number(e.q),
+            ts = Number(e.T || e.E || Date.now())
+          if (px > 0 && qty > 0) {
+            this.micro.onAggTrade('um', sym, px, qty, Boolean(e.m), ts, e.a)
+            this.emitRealtimeTick('um', sym, { lastPrice: px, ts })
+          }
+        },
+      ),
+    )
+  }
   private listen(m: Market) {
     this.sockets[m].push(
       new Socket(this.base(m), ['!miniTicker@arr'], (batch) => {
@@ -344,15 +456,18 @@ export class Feeds {
           if (!r.s || !(this.eligible[m]?.has(r.s) ?? (m === 'spot' || /^[^_]+USD[TC]$/.test(r.s)))) continue
           this.addTicker(m, r)
           this.latestTicker[m] = Math.max(this.latestTicker[m], +r.E || 0)
+          if (m === 'um' && +r.c > 0) {
+            this.emitRealtimeTick('um', r.s, { lastPrice: +r.c, ts: +r.E || Date.now() })
+          }
         }
       }),
     )
-    if (m === 'um')
+    if (m === 'um') {
       this.sockets.um.push(
         new Socket(this.base(m), ['!markPrice@arr@1s'], (batch) => {
           if (!Array.isArray(batch)) return
           for (const r of batch)
-            if (r.s && r.e === 'markPriceUpdate' && +r.p > 0)
+            if (r.s && r.e === 'markPriceUpdate' && +r.p > 0) {
               this.marks.set(r.s, {
                 symbol: r.s,
                 markPrice: r.p,
@@ -361,8 +476,12 @@ export class Feeds {
                 nextFundingTime: r.T,
                 time: r.E,
               })
+              this.emitRealtimeTick('um', r.s, { markPrice: +r.p, ts: +r.E || Date.now() })
+            }
         }),
       )
+      this.syncPriorityMicroStreams()
+    }
   }
   currentMark(s: string) {
     const mark = this.marks.get(s)
@@ -400,8 +519,18 @@ export class Feeds {
             feed,
           ),
         )
-    } catch (e) {
-      this.errors[m] = msg(e)
+    } catch (e: any) {
+      const keepWarmState =
+        background &&
+        this.updated[m] > 0 &&
+        Date.now() - this.updated[m] < 300_000 &&
+        this.isStreamHealthy(m) &&
+        !e?.localLimit &&
+        !detectLimit(e) &&
+        Number(e?.status) !== 451
+      if (!keepWarmState) {
+        this.errors[m] = msg(e)
+      }
       throw e
     }
   }
@@ -421,6 +550,9 @@ export class Feeds {
   }
   private saved = 0
   private refreshing = { spot: 0, um: 0 }
+  private isStreamHealthy(m: Market, now = Date.now()) {
+    return this.sockets[m].length > 0 && this.sockets[m].every((s) => now - s.last < 45000)
+  }
   private maintain() {
     const now = Date.now()
     for (const [k, d] of this.details)
@@ -430,7 +562,7 @@ export class Feeds {
       }
     for (const m of ['spot', 'um'] as const) {
       if (!this.started[m]) continue
-      const healthy = this.sockets[m].length > 0 && this.sockets[m].every((s) => now - s.last < 45000)
+      const healthy = this.isStreamHealthy(m, now)
       if (now - this.refreshing[m] > (this.errors[m] ? 60000 : healthy ? 120000 : 15000)) {
         this.refreshing[m] = now
         void this.refresh(m, true).catch(() => {})
@@ -448,6 +580,7 @@ export class Feeds {
       }
     }
     if (now - this.saved >= minute) this.saved = now
+    if (this.started.um) this.syncPriorityMicroStreams()
     if (
       this.started.um &&
       !this.errors.um &&
@@ -667,8 +800,18 @@ export class Feeds {
               }
             }
           }
-          if (e.p && e.e === 'markPriceUpdate') events.set('mark', e)
-          if (e.e === 'aggTrade') events.set('trade', e)
+          if (e.p && e.e === 'markPriceUpdate') {
+            events.set('mark', e)
+            if (+e.p > 0) this.emitRealtimeTick(m, s, { markPrice: +e.p, ts: +(e.E || Date.now()) })
+          }
+          if (e.e === 'aggTrade') {
+            events.set('trade', e)
+            if (+e.p > 0 && +e.q > 0) {
+              const ts = +(e.T || e.E || Date.now())
+              this.micro.onAggTrade(m, s, +e.p, +e.q, Boolean(e.m), ts)
+              this.emitRealtimeTick(m, s, { lastPrice: +e.p, ts })
+            }
+          }
         },
         () => {
           // Evict cached REST klines upon WS open/reconnect so any missed closed bars are backfilled cleanly
@@ -748,9 +891,15 @@ export class Feeds {
         this.cache.delete(path)
       }
     }
+    if (bars.length) this.micro.seedFromBars(m, s, bars)
     return { bars, live: !!k, mark: d?.events.get('mark')?.p }
   }
   peekTapeBook(m: string, pair: string): { askPrice?: string; bidPrice?: string } | undefined {
+    const mkt = market(m)
+    const fastBbo = this.micro.peekBbo(mkt, pair, 10_000)
+    if (fastBbo) {
+      return { bidPrice: String(fastBbo.bidPrice), askPrice: String(fastBbo.askPrice) }
+    }
     const book = this.details.get(`${m}:${pair}:depth`)?.events.get('book')
     if (!book || !(Math.abs(Date.now() - Number(book.T || 0)) < 10_000)) return undefined
     const askPrice = book.asks?.[0]?.[0]
@@ -788,7 +937,7 @@ export class Feeds {
   private fallback = new Map<string, { ts: number; data: Promise<any> }>()
   async preview(m: string, pair: string, api: Gateway) {
     const spot = m === 'spot'
-    const result = await this.publicData(
+    let result = await this.publicData(
       m,
       'exchangeInfo',
       {},
@@ -796,6 +945,9 @@ export class Feeds {
       api,
       spot ? 'exchangeInfo' : 'exchangeInformation',
     )
+    if (spot && (!Array.isArray(result?.symbols) || !result.symbols.some((x: Dict) => x?.symbol === pair))) {
+      result = await this.publicData('spot', 'exchangeInfo', { symbol: pair }, 300000, api, 'exchangeInfo')
+    }
     const { s, f } = readRules(result, pair)
     return { ...displayRules(venueFor(m), pair, s, f), account: '', preview: true }
   }
@@ -856,8 +1008,11 @@ export class Feeds {
     const depth = stream(key, 'public', ['depth20'], (e, events) => {
       const bids = e.bids ?? e.b,
         asks = e.asks ?? e.a
-      if (Array.isArray(bids) && bids.length && Array.isArray(asks) && asks.length)
-        events.set('book', { bids, asks, T: e.T || e.E || Date.now() })
+      if (Array.isArray(bids) && bids.length && Array.isArray(asks) && asks.length) {
+        const ts = Number(e.T || e.E || Date.now())
+        events.set('book', { bids, asks, T: ts })
+        if (m === 'spot' || m === 'um') this.micro.onDepth(m, pair, bids, asks, ts)
+      }
     })?.get('book')
     const quotes = stream(
       key + ':quote',
@@ -933,8 +1088,11 @@ export class Feeds {
       const socket = new Socket(this.base(m, 'public'), [pair.toLowerCase() + '@depth20'], (e) => {
         const bids = e.bids ?? e.b,
           asks = e.asks ?? e.a
-        if (Array.isArray(asks) && asks.length && Array.isArray(bids) && bids.length)
-          events.set('book', { bids, asks, T: e.T || Date.now() })
+        if (Array.isArray(asks) && asks.length && Array.isArray(bids) && bids.length) {
+          const ts = Number(e.T || e.E || Date.now())
+          events.set('book', { bids, asks, T: ts })
+          this.micro.onDepth(m, pair, bids, asks, ts)
+        }
       })
       this.details.set(key, { socket, events, at: Date.now() })
     }
@@ -946,6 +1104,43 @@ export class Feeds {
       fresh ? live : this.get(roots[m] + '/depth?symbol=' + s + '&limit=20', 2200),
       this.get(roots[m] + '/trades?symbol=' + s + '&limit=20', 2500),
     ])
+    if (!fresh && Array.isArray(depth?.bids) && Array.isArray(depth?.asks)) {
+      this.micro.onDepth(m, pair, depth.bids, depth.asks, Number(depth.T || Date.now()))
+    }
+    const preSnap = this.micro.snapshot(m, pair)
+    if (preSnap.vwap1h == null) {
+      const mins = this.minutes.get(m + pair)
+      if (mins?.length) {
+        this.micro.seedFromBars(
+          m,
+          pair,
+          mins.map((x) => ({
+            time: x.ts,
+            open: x.price,
+            high: x.price,
+            low: x.price,
+            close: x.price,
+            volume: x.price > 0 ? x.volume / x.price : 0,
+            quoteVolume: x.volume,
+          })),
+        )
+      }
+    }
+    if (preSnap.takerBuyRatio5m == null && Array.isArray(trades)) {
+      for (const tr of trades) {
+        if (+tr.price > 0 && +tr.qty > 0) {
+          this.micro.onAggTrade(
+            m,
+            pair,
+            +tr.price,
+            +tr.qty,
+            Boolean(tr.isBuyerMaker),
+            Number(tr.time || Date.now()),
+            tr.id ?? tr.a,
+          )
+        }
+      }
+    }
     const buys = trades
       .filter((r: any) => !r.isBuyerMaker)
       .reduce((n: number, r: any) => n + Number(r.qty), 0)
@@ -957,6 +1152,7 @@ export class Feeds {
       buys,
       sells: trades.reduce((n: number, r: any) => n + Number(r.qty), 0) - buys,
       trades: [...trades].reverse(),
+      microstructure: this.micro.snapshot(m, pair),
       asOf: depth.T || trades.at(-1)?.time,
     }
   }
@@ -1011,6 +1207,7 @@ export class Feeds {
   stop() {
     this.done = true
     clearInterval(this.timer)
+    this.priorityMicroSockets.splice(0).forEach((w) => w.close())
     Object.values(this.sockets)
       .flat()
       .forEach((w) => w.close())

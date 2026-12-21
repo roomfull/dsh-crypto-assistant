@@ -374,8 +374,11 @@ export class History {
     return data
   }
   async pairs(m: 'um' | 'spot', quote: string) {
-    const root = m === 'um' ? 'https://fapi.binance.com/fapi/v1' : 'https://data-api.binance.vision/api/v3'
-    const r = (await this.json(root + '/exchangeInfo')) as Dict
+    const url =
+      m === 'um'
+        ? 'https://fapi.binance.com/fapi/v1/exchangeInfo'
+        : 'https://data-api.binance.vision/api/v3/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false'
+    const r = (await this.json(url)) as Dict
     return (r.symbols as Dict[])
       .filter(
         (x) =>

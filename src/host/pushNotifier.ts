@@ -317,6 +317,10 @@ export class PushNotifier {
 
   private entryBuckets = new Map<string, CoalescedEntryFill>()
   private partialCloseBuckets = new Map<string, CoalescedPartialClose>()
+  private terminalCloseBuckets = new Map<
+    string,
+    { ev: Extract<PlanPushEvent, { kind: 'plan_close' }>; timer: NodeJS.Timeout }
+  >()
   private retryTimers = new Set<NodeJS.Timeout>()
   private inFlightControllers = new Set<AbortController>()
   private closedPlanKeys = new Set<string>()
@@ -503,6 +507,11 @@ export class PushNotifier {
 
   private clearClosedMarkersForPlan(planId: string): void {
     if (!planId) return
+    const pendingTerm = this.terminalCloseBuckets.get(planId)
+    if (pendingTerm) {
+      clearTimeout(pendingTerm.timer)
+      this.terminalCloseBuckets.delete(planId)
+    }
     const prefix = planId + ':'
     for (const k of [...this.closedPlanKeys]) {
       if (k === planId || k.startsWith(prefix)) {
@@ -733,27 +742,27 @@ export class PushNotifier {
         this.partialCloseBuckets.delete(ev.planId)
       }
 
-      const closeDedupeKey = `${ev.planId}:${ev.closedQty}`
       if (this.hasClosedMarkerForPlan(ev.planId, ev.closedQty)) return
-      this.closedPlanKeys.add(closeDedupeKey)
-      if (this.closedPlanKeys.size > 600) {
-        const oldest = this.closedPlanKeys.values().next().value
-        if (oldest) this.closedPlanKeys.delete(oldest)
+
+      const existingTerm = this.terminalCloseBuckets.get(ev.planId)
+      if (existingTerm) {
+        clearTimeout(existingTerm.timer)
+        existingTerm.ev = ev
+      } else {
+        const placeholderTimer = setTimeout(() => {}, 0)
+        clearTimeout(placeholderTimer)
+        this.terminalCloseBuckets.set(ev.planId, { ev, timer: placeholderTimer })
       }
 
-      const prefix = ev.env === 'paper' ? '[模拟] ' : ''
-      const unit = inferUmMarginAsset(ev.symbol)
-      const netPnl = ev.realizedPnl - ev.feeUsdt
-      const label = closeReasonLabel(ev.closeReason, netPnl)
-      const dirText = ev.side === 'LONG' ? '多' : '空'
-
-      const title = `${prefix}${label} · ${ev.symbol} (${fmtSigned(netPnl, 2)} ${unit})`
-      const body =
-        `方向: ${dirText} (${ev.side} ${ev.leverage}×) · 结清 ${fmtNum(ev.filledQty, 6)}\n` +
-        `均价: 开 ${fmtNum(ev.avgEntryPrice, 6)} → 平 ${fmtNum(ev.avgExitPrice, 6)}\n` +
-        `净盈亏: ${fmtSigned(netPnl, 4)} ${unit} (毛 ${fmtSigned(ev.realizedPnl, 4)} / 费 ${ev.feeUsdt.toFixed(4)})`
-
-      this.dispatchAsync(title, body)
+      if (ev.env === 'paper' || this.coalesceMs <= 0) {
+        this.flushTerminalCloseBucket(ev.planId)
+      } else {
+        const bucket = this.terminalCloseBuckets.get(ev.planId)!
+        const settleDelayMs = Math.min(this.coalesceMs, 800)
+        const t = setTimeout(() => this.flushTerminalCloseBucket(ev.planId), settleDelayMs)
+        t.unref?.()
+        bucket.timer = t
+      }
       return
     }
 
@@ -764,7 +773,14 @@ export class PushNotifier {
     } catch {
       return
     }
-    if (!sliceDec.isFinite() || sliceDec.lte(0) || this.hasClosedMarkerForPlan(ev.planId, ev.closedQty)) return
+    if (
+      !sliceDec.isFinite() ||
+      sliceDec.lte(0) ||
+      this.hasClosedMarkerForPlan(ev.planId, ev.closedQty) ||
+      this.terminalCloseBuckets.has(ev.planId)
+    ) {
+      return
+    }
 
     const sliceQuote = sliceDec.mul(ev.sliceExitPrice > 0 ? ev.sliceExitPrice : ev.avgExitPrice)
     const existing = this.partialCloseBuckets.get(ev.planId)
@@ -803,6 +819,36 @@ export class PushNotifier {
       t.unref?.()
       bucket.timer = t
     }
+  }
+
+  private flushTerminalCloseBucket(planId: string) {
+    const b = this.terminalCloseBuckets.get(planId)
+    if (!b) return
+    clearTimeout(b.timer)
+    this.terminalCloseBuckets.delete(planId)
+
+    const ev = b.ev
+    const closeDedupeKey = `${ev.planId}:${ev.closedQty}`
+    if (this.hasClosedMarkerForPlan(ev.planId, ev.closedQty)) return
+    this.closedPlanKeys.add(closeDedupeKey)
+    if (this.closedPlanKeys.size > 600) {
+      const oldest = this.closedPlanKeys.values().next().value
+      if (oldest) this.closedPlanKeys.delete(oldest)
+    }
+
+    const prefix = ev.env === 'paper' ? '[模拟] ' : ''
+    const unit = inferUmMarginAsset(ev.symbol)
+    const netPnl = ev.realizedPnl - ev.feeUsdt
+    const label = closeReasonLabel(ev.closeReason, netPnl)
+    const dirText = ev.side === 'LONG' ? '多' : '空'
+
+    const title = `${prefix}${label} · ${ev.symbol} (${fmtSigned(netPnl, 2)} ${unit})`
+    const body =
+      `方向: ${dirText} (${ev.side} ${ev.leverage}×) · 结清 ${fmtNum(ev.filledQty, 6)}\n` +
+      `均价: 开 ${fmtNum(ev.avgEntryPrice, 6)} → 平 ${fmtNum(ev.avgExitPrice, 6)}\n` +
+      `净盈亏: ${fmtSigned(netPnl, 4)} ${unit} (毛 ${fmtSigned(ev.realizedPnl, 4)} / 费 ${ev.feeUsdt.toFixed(4)})`
+
+    this.dispatchAsync(title, body)
   }
 
   private flushPartialCloseBucket(planId: string) {
@@ -946,6 +992,8 @@ export class PushNotifier {
     this.entryBuckets.clear()
     for (const b of this.partialCloseBuckets.values()) clearTimeout(b.timer)
     this.partialCloseBuckets.clear()
+    for (const b of this.terminalCloseBuckets.values()) clearTimeout(b.timer)
+    this.terminalCloseBuckets.clear()
     for (const t of this.retryTimers) clearTimeout(t)
     this.retryTimers.clear()
     for (const c of this.inFlightControllers) {

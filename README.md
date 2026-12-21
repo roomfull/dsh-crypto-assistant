@@ -50,7 +50,7 @@
 固定版本、免编译，且完全跳过安装期脚本执行（含模拟盘旧表 `update_time → updated_at` 与早期持仓 `created_at` 自动无损迁移，无需重置模拟盘；升级前建议先备份本地数据库）：
 
 ```sh
-dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.2.9/dsh-crypto-assistant-3.2.9.tgz --ignore-scripts
+dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.3.3/dsh-crypto-assistant-3.3.3.tgz --ignore-scripts
 ```
 
 ### 方式二：直接从 GitHub 仓库一键安装
@@ -113,9 +113,9 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 <details>
 <summary><b>展开查看全部 21 个内置工具清单与大数据分页机制</b></summary>
 
-- **公开行情与资讯（6 个）**：`market_overview`、`market_chart`（支持 `tailLimit` 轻量截取最近 N 根 K 线，指标与支撑压力仍按全量历史计算）、`market_derivatives`、`market_scanner`、`market_orderbook`、`market_news`
+- **公开行情与资讯（6 个）**：`market_overview`、`market_chart`（支持 `tailLimit` 轻量截取最近 N 根 K 线，保留全量指标、支撑压力与有记忆迟滞的机械状态摘要 `regime`）、`market_derivatives`、`market_scanner`、`market_orderbook`（内置实时微观结构 `microstructure`：Stoikov 微观价、OFI 挂撤失衡、CVD/吸收识别、VPIN 毒性流与 1h/4h VWAP 及成交密集区）、`market_news`
 - **量化研究与回测（7 个）**：`market_smc`（支持 `waitMs` 单步同步等待直返）、`market_score`（支持 `waitMs` 单步同步等待直返）、`strategy_library`、`strategy_backtest`、`strategy_performance`、`market_history`、`research_job`
-- **零 Token 唤醒与受控交易计划（2 个）**：`hook_manage`、`trade_plan`（旁观会话执行 `list / get / dry_run` 或 `status / audit` 只读查询时，严格保持原值班会话唤醒路由不被抢占）
+- **零 Token 唤醒与受控交易计划（2 个）**：`hook_manage`（支持 `planId` 绑定 1:1 专属驻留管单 Subagent 零排队直投与 `episode` 连续成交世代事件时间证据链）、`trade_plan`（支持 `SMART_GTX` 动态贴盘、`entryZone` 区间梯队单、`trigger+entryBand` 激活均价带、`cancelIf` 毫秒级本币/跨币撤单护栏与 `toxicityShield` VPIN 瀑布避险；跨会话只读查询不抢占原值班唤醒路由）
 - **本地提醒与续页（2 个）**：`alert_manage`、`binance_result_page`
 - **授权账户与官方 MCP 桥接（4 个）**：`account_overview`、`account_orders`、`tool_search`、`tool_execute`
 
@@ -147,7 +147,7 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 
 ## 源码构建与自动化验证
 
-3.2.9 新增 Bark 手机消息零 Token 直推、原生 HTTP/2 单飞多路复用连接池与零字节安全重试边界、私有流 WS 心跳保活与分级兜底巡检、OI 异动按需全市场扫描，以及多会话只读不抢路由与 `market_chart(tailLimit)` / `market_smc` / `market_score(waitMs)` 工具增强。以下命令用于本地构建和验证 3.2.9：
+3.3.3 新增实时订单流微观结构引擎 `MicrostructureEngine`（Stoikov 微观价、OFI、CVD/多空吸收识别、VPIN 毒性流、1h/4h VWAP 与成交密集区，含跨断流 61s 新世代 `epoch*` 与滚动 5m 指标无歧义对齐）、`market_chart` 有记忆迟滞机械状态摘要 `regime`（`trending / ranging / transition`、ADX14、CHOP14、NATR%14 与 `box24`）、`trade_plan` 五大量化执行原语（`SMART_GTX` 动态贴盘追价、`entryZone` 区间梯队单、`trigger + entryBand` 双向防误触扫低收回/突破均价带、`cancelIf` 毫秒级本币与跨币撤单护栏、`toxicityShield` VPIN 瀑布暂撤避险）、`hook_manage` 按 `planId` 1:1 专属驻留管单 Subagent 并发直投与 `episode` 亚秒级密封事件时间证据链（隔离标记价与真实成交价、进区前旧吸收不沿用、撤销不复活），以及工作区脱敏运行策略镜像；完整包含 3.2.10–3.2.14 实盘多笔分片成交/`avgPrice="0.00000"` 回查对账、`CLOSED` 迟到回执盈亏修正、`Decimal` 精确费率累加与 HTTP/2 流控扩容。以下命令用于本地构建和验证 3.3.3：
 
 - **Bark 手机推送与故障隔离**：支持粘贴裸设备密钥、官方/局域网自建地址或 `curl` 示例；分片成交 2.5 秒合并推送、平仓结清精确计算 USDT/USDC 净盈亏，5xx 单次重试、超时或失败绝不阻塞实盘交易与保护单，界面与日志全程脱敏设备密钥。
 - **原生 HTTP/2 多路复用与网络自愈**：`H2FetchPool` 单飞 ALPN 建连复用单条 TLS 连接并内置 25 秒 H2 PING 保活（支持 `NODE_USE_ENV_PROXY` 代理旁路与非 H2 回退）；严格遵守零字节安全重试边界（仅握手前断连与 `REFUSED_STREAM` 自动自愈，已发出 POST 绝不盲目重发，响应体半截断流必抛 `ECONNRESET`）；`trade_plan(status)` 遇瞬时网络抖动单次重读自愈（限流或权限错误不重试）。
@@ -158,9 +158,9 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 npm ci
 node --import tsx scripts/rate-regression.mjs  # 本地模拟请求量回归，不连接交易所
 npm run check        # 依次执行 TypeScript 类型检查、离线单测、前后台构建与隔离环境冒烟测试
-npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.2.9.tgz
+npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.3.3.tgz
 # 退出 DeepSeek Harness 后安装本地构建
-dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.2.9.tgz" --offline --ignore-scripts
+dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.3.3.tgz" --offline --ignore-scripts
 ```
 
 如已安装 Playwright，可用 `node scripts/check-hook-panel.cjs` 离线检查提醒页。可选环境变量 `CHROME_BIN` 指定浏览器路径，`HOOK_PREVIEW_DIR` 指定已有截图目录。

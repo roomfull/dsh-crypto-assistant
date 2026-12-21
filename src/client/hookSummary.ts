@@ -94,7 +94,8 @@ export function hookSummary(h: Pick<QuantHookRecord, 'kind' | 'spec' | 'interval
     const op = comparisons[priceOps[rule]]
     return op && numeric(value) ? { title: '价格提醒', detail: field + op + ' ' + number.format(value) } : fallback
   }
-  const x = s.expr ?? s.condition ?? s
+  const rawExprSpec = s.episode !== undefined ? Object.fromEntries(Object.entries(s).filter(([k]) => k !== 'episode')) : s
+  const x = rawExprSpec.expr ?? rawExprSpec.condition ?? rawExprSpec
   if (!x || typeof x !== 'object' || Array.isArray(x)) return fallback
   if (macdFlip(x)) {
     const direction = x.side === 'long' ? '由负转正' : x.side === 'short' ? '由正转负' : '正负切换'

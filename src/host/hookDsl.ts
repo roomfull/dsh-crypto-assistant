@@ -74,11 +74,26 @@ export type HookEvalInput = {
     markPrice: number
     bidPrice?: number
     askPrice?: number
+    bookSource?: 'live_bbo' | 'rest_bbo' | 'mark_fallback'
+    lastPriceSource?: 'agg_trade' | 'ticker' | 'paper_quote' | 'mark_fallback'
+    lastTradeTs?: number
+    markTs?: number
     change24h?: number
     fundingRate?: number
     oi?: number
     ratio?: number
     buyRatio?: number
+    microprice?: number | null
+    microSkewBps?: number | null
+    ofiNorm1m?: number | null
+    ofiNorm5m?: number | null
+    takerBuyRatio1m?: number | null
+    takerBuyRatio5m?: number | null
+    vpin?: number | null
+    vwap1h?: number | null
+    vwap1hDistBps?: number | null
+    drawdownFromHighBps15m?: number | null
+    bounceFromLowBps15m?: number | null
   }
   closedBars: Bar[]
   higherBars?: Bar[]
@@ -167,6 +182,17 @@ const ALLOWED_FIELDS = new Set<string>([
   'mfeR',
   'maeR',
   'unfilledAgeSec',
+  'microprice',
+  'microSkewBps',
+  'ofiNorm1m',
+  'ofiNorm5m',
+  'takerBuyRatio1m',
+  'takerBuyRatio5m',
+  'vpin',
+  'vwap1h',
+  'vwap1hDistBps',
+  'drawdownFromHighBps15m',
+  'bounceFromLowBps15m',
 ])
 
 function normalizeFieldAlias(name: string): string {
@@ -314,8 +340,23 @@ export function hookQuoteNeeds(expr: HookExpr) {
       extractOperandField(d.right ?? d.value),
     ]) {
       if (!field) continue
-      if (['askPrice', 'bidPrice', 'spreadBps'].includes(field)) needs.book = true
-      else if (['lastPrice', 'markPrice'].includes(field)) needs.price = true
+      if (['askPrice', 'bidPrice', 'spreadBps', 'microprice', 'microSkewBps'].includes(field)) needs.book = true
+      else if (
+        [
+          'lastPrice',
+          'markPrice',
+          'ofiNorm1m',
+          'ofiNorm5m',
+          'takerBuyRatio1m',
+          'takerBuyRatio5m',
+          'vpin',
+          'vwap1h',
+          'vwap1hDistBps',
+          'drawdownFromHighBps15m',
+          'bounceFromLowBps15m',
+        ].includes(field)
+      )
+        needs.price = true
       else if (!['fundingRate', 'change24h'].includes(field)) {
         needs.bars = true
         if (/^(positionPnl|mae|mfe)/.test(field)) needs.price = true
@@ -670,6 +711,23 @@ function buildSeries(input: HookEvalInput, scoreModel: ScoreModel, smcOpts?: Par
     ['mfeR', initRisk > 0 ? mfeUsdt / initRisk : 0],
     ['maeR', initRisk > 0 ? maeUsdt / initRisk : 0],
     ['unfilledAgeSec', input.unfilledAgeSec != null && Number.isFinite(input.unfilledAgeSec) ? input.unfilledAgeSec : 0],
+    ['microprice', q.microprice != null && Number.isFinite(q.microprice) ? q.microprice : null],
+    ['microSkewBps', q.microSkewBps != null && Number.isFinite(q.microSkewBps) ? q.microSkewBps : null],
+    ['ofiNorm1m', q.ofiNorm1m != null && Number.isFinite(q.ofiNorm1m) ? q.ofiNorm1m : null],
+    ['ofiNorm5m', q.ofiNorm5m != null && Number.isFinite(q.ofiNorm5m) ? q.ofiNorm5m : null],
+    ['takerBuyRatio1m', q.takerBuyRatio1m != null && Number.isFinite(q.takerBuyRatio1m) ? q.takerBuyRatio1m : null],
+    ['takerBuyRatio5m', q.takerBuyRatio5m != null && Number.isFinite(q.takerBuyRatio5m) ? q.takerBuyRatio5m : null],
+    ['vpin', q.vpin != null && Number.isFinite(q.vpin) ? q.vpin : null],
+    ['vwap1h', q.vwap1h != null && Number.isFinite(q.vwap1h) ? q.vwap1h : null],
+    ['vwap1hDistBps', q.vwap1hDistBps != null && Number.isFinite(q.vwap1hDistBps) ? q.vwap1hDistBps : null],
+    [
+      'drawdownFromHighBps15m',
+      q.drawdownFromHighBps15m != null && Number.isFinite(q.drawdownFromHighBps15m) ? q.drawdownFromHighBps15m : null,
+    ],
+    [
+      'bounceFromLowBps15m',
+      q.bounceFromLowBps15m != null && Number.isFinite(q.bounceFromLowBps15m) ? q.bounceFromLowBps15m : null,
+    ],
   ])
 
   return { seriesByField, scalars, smc, researchFrames, scoreModel }

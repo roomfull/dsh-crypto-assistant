@@ -113,8 +113,63 @@ export function tradePlanSchema() {
       leverage: { type: 'integer' },
       stopLossPrice: { type: 'number', description: 'open 时强制必填的止损触发价（标记价）' },
       takeProfitPrice: { type: 'number', description: '可选止盈触发价（标记价）' },
-      type: { type: 'string', enum: ['MARKET', 'LIMIT'], description: 'close 主动平仓时的委托类型，默认 MARKET' },
-      closeType: { type: 'string', enum: ['MARKET', 'LIMIT'] },
+      execMode: {
+        type: 'string',
+        enum: ['LIMIT', 'MARKET', 'SMART_GTX', 'ZONE_LADDER', 'TRIGGER_BAND'],
+        description:
+          '量化执行模式：open 支持 LIMIT / MARKET / SMART_GTX（贴盘0bp动态追价） / ZONE_LADDER（区间梯队单） / TRIGGER_BAND（触发激活+目标均价带）；close 支持 MARKET / LIMIT / SMART_GTX',
+      },
+      worstPrice: {
+        type: 'number',
+        description: 'SMART_GTX 或 TRIGGER_BAND 模式下的最差可接受成交边界价（做多最高买价上限 / 做空最低卖价下限；平仓防守触发线）',
+      },
+      chaseWaitSec: {
+        type: 'integer',
+        description: 'SMART_GTX 动态贴盘追价每次等待间隔秒数（1..60，默认 3）',
+      },
+      maxChases: {
+        type: 'integer',
+        description: 'SMART_GTX 最大撤改追价次数（0..30，默认 5）',
+      },
+      iocFallback: {
+        type: 'boolean',
+        description: 'SMART_GTX 入场追满次数后若对手价仍在 worstPrice 内，是否用 IOC 限价锁上限扫单成交（默认 false）',
+      },
+      marketFallback: {
+        type: 'boolean',
+        description: 'close 使用 SMART_GTX 追价超时或跌破 worstPrice 时是否自动转市价兜底平仓（默认 true）',
+      },
+      cancelIf: {
+        type: 'object',
+        additionalProperties: true,
+        description:
+          '本地毫秒级（<50ms）自动撤单护栏：{ markAbove?, markBelow?, lastAbove?, lastBelow?, cross?: [{ symbol, markAbove?, markBelow?, lastAbove?, lastBelow? }] }',
+      },
+      trigger: {
+        type: 'object',
+        additionalProperties: true,
+        description:
+          '触发动态建仓配置：{ mode?: "SWEEP_RECLAIM"|"BREAKOUT", armZone?: [low, high], triggerPrice, priceSource?: "last"|"mark", requireNonToxic?: boolean }',
+      },
+      entryBand: {
+        type: 'object',
+        additionalProperties: true,
+        description:
+          '触发后均价带执行配置：{ worstPrice, targetAvgPrice?, execMode?: "SMART_GTX"|"LIMIT_IOC"|"LIMIT_GTC", chaseWaitSec?, maxChases?, iocFallback? }',
+      },
+      entryZone: {
+        type: 'object',
+        additionalProperties: true,
+        description:
+          'OB/FVG 区间分档梯队挂单：{ low, high, slices?: 1..4, skew?: "deep_heavy"|"equal"|"front_heavy"|"target_avg", targetAvgPrice? }',
+      },
+      toxicityShield: {
+        anyOf: [{ type: 'boolean' }, { type: 'object', additionalProperties: true }],
+        description:
+          'VPIN 瀑布毒性流自动避险护盾：默认对被动 LIMIT / ZONE_LADDER 开启（高毒性急杀贴近挂单时 <50ms 自动暂撤防接飞刀，企稳自动重挂）',
+      },
+      type: { type: 'string', enum: ['MARKET', 'LIMIT', 'SMART_GTX'], description: 'close 主动平仓时的委托类型，默认 MARKET' },
+      closeType: { type: 'string', enum: ['MARKET', 'LIMIT', 'SMART_GTX'] },
       price: { type: 'number', description: 'close 使用 LIMIT 限价平仓时的委托价' },
       closePrice: { type: 'number' },
       timeInForce: { type: 'string', enum: ['GTC', 'IOC', 'FOK', 'GTX'] },
@@ -157,6 +212,11 @@ export function hookManageSchema() {
     properties: {
       action: { type: 'string', enum: ['create', 'list', 'get', 'pause', 'resume', 'remove', 'dry_run'] },
       id: { type: 'string' },
+      planId: {
+        type: 'string',
+        description:
+          '可选绑定指定在途交易计划 ID（命中后直投该计划专属驻留管单 Subagent 零排队并发处理，计划结清时自动过期；空仓 SIGNAL 监控请省略或传空字符串归属主会话）',
+      },
       kind: { type: 'string', enum: ['order', 'price', 'indicator', 'dsl'] },
       symbol: { type: 'string' },
       interval: { type: 'string' },
@@ -171,7 +231,13 @@ export function hookManageSchema() {
           { type: 'object', additionalProperties: true },
           { type: 'array', items: { type: 'object', additionalProperties: true } },
         ],
-        description: '触发条件结构：支持对象（如 { all: [...] }）或直接传入顶层规则数组 Rule[]',
+        description: '触发条件结构：支持对象（如 { all: [...] }）或直接传入顶层规则数组 Rule[]；也可附带可选 episode 事件时间序列取证配置',
+      },
+      episode: {
+        type: 'object',
+        additionalProperties: true,
+        description:
+          '可选事件时间序列取证配置（按连续成交世代记录进区->区内同向吸收->收回/先撤销密封证据链，仅取证不代下单）：{ opportunityKey?, side: "LONG"|"SHORT", sweepZone: [low, high], reclaimPrice, worstPrice?, cancelPrice?, targetCancelPrice?, priceSource?: "last"|"mark" }',
       },
       status: { type: 'string' },
       sessionId: { type: 'string' },
@@ -236,6 +302,7 @@ export class Assistant {
   )
   private lastFallbackReconcile = 0
   private lastRoutineReconcile = 0
+  private lastPolicyHeartbeat = 0
   private hadStream = false
   private spotAccountCache: {
     account: string
@@ -254,6 +321,10 @@ export class Assistant {
     this.plans.setStreamConnected(connected)
     void this.hooks.tick().catch(() => {})
     const now = Date.now()
+    if (now - this.lastPolicyHeartbeat >= 60_000) {
+      this.lastPolicyHeartbeat = now
+      this.mirror?.syncRuntimePolicy?.(this.risk.config, now)
+    }
     const liveRateLimited = this.risk.config.mode === 'live' && this.api.isRateLimited(now, 'futures_usds')
     if (this.risk.config.mode === 'live' && this.api.ready && !this.recorder.state.stream && !liveRateLimited) {
       // P1-9: 15s fallback polling when private stream is disconnected and active trade duty exists;
@@ -303,6 +374,22 @@ export class Assistant {
   }
 
   constructor() {
+    this.plans.setMicrostructureProvider((sym, now) => this.feed.micro.snapshot('um', sym, now))
+    this.feed.onRealtimeTick = (ev) => {
+      if (ev.market === 'um') {
+        this.plans.onRealtimeQuoteTick(
+          ev.symbol,
+          {
+            markPrice: ev.markPrice,
+            lastPrice: ev.lastPrice,
+            bidPrice: ev.bidPrice,
+            askPrice: ev.askPrice,
+          },
+          ev.ts,
+        )
+        this.hooks?.onRealtimeTick?.(ev)
+      }
+    }
     this.feed.setPriorityUmSymbolsProvider(() => {
       const syms = new Set<string>(this.risk.config.symbolWhitelist)
       try {
@@ -313,6 +400,12 @@ export class Assistant {
             : 'paper:default'
         for (const p of this.plans.listPlans({ env, accountKey: accKey, activeOnly: true, limit: 100 })) {
           if (p.symbol) syms.add(p.symbol)
+          for (const c of p.execPolicy?.cancelIf?.cross ?? []) {
+            if (c.symbol) syms.add(c.symbol)
+          }
+        }
+        for (const h of this.hooks?.listHooks?.({ env, accountKey: accKey, status: 'active', limit: 100 }) ?? []) {
+          if (h.symbol) syms.add(h.symbol)
         }
       } catch {}
       return syms
@@ -379,6 +472,8 @@ export class Assistant {
       }
     }
     this.plans.onWakeNotice = (notice) => this.hooks.enqueuePlanNotice(notice)
+    this.plans.onPlanTerminal = (plan) => this.hooks.handlePlanTerminal(plan)
+    this.plans.onPlanLifecycleBootstrap = (plan, phase) => this.hooks.scheduleSubagentBootstrapCheck(plan.planId, phase)
     this.plans.onAlert = (text) => notify(text)
     this.plans.onPushEvent = (ev) => {
       try {
@@ -549,10 +644,60 @@ export class Assistant {
     return data
   }
 
-  async dispatchTradePlan(v: Dict, meta: { sessionId?: string; modelId?: string } = {}): Promise<any> {
+  async dispatchTradePlan(
+    v: Dict,
+    meta: { sessionId?: string; modelId?: string; callerAgent?: any } = {},
+  ): Promise<any> {
     const action = String(v.action || 'status').trim()
-    if (meta.sessionId && !['list', 'list_decisions', 'list_experiments'].includes(action)) {
-      this.hooks?.noteActiveSession?.(meta.sessionId)
+    const rawSid = String(meta.sessionId || '').trim()
+    const caller = this.hooks?.resolveCallerIdentity
+      ? this.hooks.resolveCallerIdentity(meta.sessionId, meta.callerAgent)
+      : {
+          rawSessionId: rawSid,
+          rootSessionId: rawSid,
+          isSubagent: false,
+          boundPlan: null,
+        }
+    if (!['list', 'list_decisions', 'list_experiments'].includes(action)) {
+      if (!caller.isSubagent && caller.rootSessionId) {
+        this.hooks?.noteActiveSession?.(caller.rootSessionId)
+      } else if (caller.isSubagent && caller.rootSessionId && !this.store?.get?.<string>('lastActiveSession:any', '')) {
+        this.hooks?.noteActiveSession?.(caller.rootSessionId)
+      }
+    }
+    if (caller.boundPlan) {
+      if (action === 'open' || action === 'add') {
+        throw Error(
+          `权限拦截：专属管单子代理仅负责已绑定计划 ${caller.boundPlan.planId} (${caller.boundPlan.symbol}) 的在途风险与止盈管理，严禁调用 trade_plan(${action}) 开新仓或顺势加仓；新开仓与加仓须由主值班会话统筹决策。`,
+        )
+      }
+      if (action === 'log_experiment') {
+        throw Error('权限拦截：专属管单子代理严禁调用 trade_plan(log_experiment)。')
+      }
+      if (action === 'modify_protection' || action === 'close' || action === 'cancel_close' || action === 'cancel') {
+        const reqPlanId = v.planId != null ? String(v.planId).trim() : ''
+        if (reqPlanId && reqPlanId !== caller.boundPlan.planId) {
+          throw Error(
+            `权限拦截：专属管单子代理仅绑定计划 ${caller.boundPlan.planId} (${caller.boundPlan.symbol})，严禁越权操作其他计划 ${reqPlanId}。`,
+          )
+        }
+        const reqSym = v.symbol != null ? String(v.symbol).trim().toUpperCase() : ''
+        if (reqSym && reqSym !== caller.boundPlan.symbol) {
+          throw Error(
+            `权限拦截：专属管单子代理仅绑定合约 ${caller.boundPlan.symbol}，严禁越权操作其他合约 ${reqSym}。`,
+          )
+        }
+        v = { ...v, planId: caller.boundPlan.planId }
+      } else if (action === 'log_decision') {
+        const reqSym = v.symbol != null ? String(v.symbol).trim().toUpperCase() : caller.boundPlan.symbol
+        if (reqSym !== caller.boundPlan.symbol) {
+          throw Error(
+            `权限拦截：专属管单子代理仅允许记录绑定合约 ${caller.boundPlan.symbol} 的管单决策（拒绝记录 ${reqSym}）。`,
+          )
+        }
+        v = { ...v, symbol: caller.boundPlan.symbol, planId: caller.boundPlan.planId }
+        meta = { ...meta, sessionId: caller.rootSessionId || meta.sessionId }
+      }
     }
     const cfg = this.risk.config
     switch (action) {
@@ -628,11 +773,11 @@ export class Assistant {
       case 'modify_protection':
         return this.plans.modifyProtection(v)
       case 'close':
-        return this.plans.closePlan(v)
+        return this.plans.closePlan(v, { isLeadCaller: Boolean(!caller.isSubagent && caller.rootSessionId) })
       case 'cancel_close':
         return this.plans.cancelCloseOrder(v)
       case 'cancel':
-        return this.plans.cancelPlan(v)
+        return this.plans.cancelPlan(v, { isLeadCaller: Boolean(!caller.isSubagent && caller.rootSessionId) })
       case 'reconcile':
         return this.plans.reconcileActiveEnv()
       case 'list': {
@@ -672,7 +817,7 @@ export class Assistant {
   async query(
     op: string,
     v: Dict = {},
-    meta: { sessionId?: string; modelId?: string } = {},
+    meta: { sessionId?: string; modelId?: string; callerAgent?: any } = {},
   ): Promise<any> {
     const args = { market: 'um', ...v }
     if (Object.hasOwn(researchTools, op)) return this.research.dispatch(op, args)
@@ -682,7 +827,7 @@ export class Assistant {
         return this.feed.overview(args)
       case 'market_chart': {
         const { bars, ...status } = await this.feed.chart(args)
-        const { values, levels, last, forming } = analysis(bars)
+        const { values, levels, regime, last, forming } = analysis(bars)
         const rawLimit = v.tailLimit != null ? Number(v.tailLimit) : NaN
         const tail =
           Number.isFinite(rawLimit) && rawLimit >= 1
@@ -694,6 +839,7 @@ export class Assistant {
           interval: v.interval || '15m',
           market: args.market,
           values,
+          regime,
           levels,
           last,
           forming,
@@ -712,7 +858,7 @@ export class Assistant {
       case 'account_orders':
         return this.account({ ...args, kind: v.kind || 'open' })
       case 'hook_manage':
-        return this.hooks.manage(v, meta.sessionId)
+        return this.hooks.manage(v, meta.sessionId, meta.callerAgent)
       case 'trade_plan':
         return this.dispatchTradePlan(v, meta)
       case 'tool_search': {
@@ -797,16 +943,29 @@ export class Assistant {
           extra: false,
           quant: qCfg,
           barkPush: this.push.publicState(),
-          quantSummary: {
-            paperAccount: paperSnap,
-            activePlans:
+          quantSummary: (() => {
+            const panelHookState = this.hooks.panelHooks(activeEnv, activeAccountKey)
+            const activeHookByPlan = new Map<string, number>()
+            for (const hk of panelHookState.hooks) {
+              if (hk.status === 'active' && hk.planId) {
+                activeHookByPlan.set(hk.planId, (activeHookByPlan.get(hk.planId) ?? 0) + 1)
+              }
+            }
+            const rawActivePlans =
               qCfg.mode === 'manual'
                 ? []
-                : this.plans.listPlans({ env: activeEnv, accountKey: activeAccountKey, activeOnly: true, limit: 20 }),
-            ...this.hooks.panelHooks(activeEnv, activeAccountKey),
-            outbox: this.hooks.listOutbox({ limit: 15 }),
-            sessionTokens: this.hooks.getSessionTokenSummary(),
-          },
+                : this.plans.listPlans({ env: activeEnv, accountKey: activeAccountKey, activeOnly: true, limit: 20 })
+            return {
+              paperAccount: paperSnap,
+              activePlans: rawActivePlans.map((p) => ({
+                ...p,
+                activeHookCount: activeHookByPlan.get(p.planId) ?? 0,
+              })),
+              ...panelHookState,
+              outbox: this.hooks.listOutbox({ limit: 15 }),
+              sessionTokens: this.hooks.getSessionTokenSummary(),
+            }
+          })(),
           tasks: this.smart.list(),
           hasTaskHistory: this.store.hasTaskHistory(this.api.account),
           smartPrefs: this.store.get('smartPrefs', null),
@@ -819,6 +978,8 @@ export class Assistant {
         // R5-09: Emergency pause MUST take effect at 0ms synchronously — NEVER queue behind an in-flight ensureLeverage mutex!
         if (v.paused === true) {
           this.risk.setPaused(true)
+          this.lastPolicyHeartbeat = Date.now()
+          this.mirror?.syncRuntimePolicy?.(this.risk.config, this.lastPolicyHeartbeat)
         }
         const outerCur = this.risk.config
         const isModeChange = v.mode !== undefined && v.mode !== outerCur.mode
@@ -827,6 +988,8 @@ export class Assistant {
             connected: this.api.ready,
             uid: this.store.uid(this.api.account),
           })
+          this.lastPolicyHeartbeat = Date.now()
+          this.mirror?.syncRuntimePolicy?.(updated, this.lastPolicyHeartbeat)
           if (updated.aiDecisionTimeoutSec === 0) {
             this.plans?.disarmAutoTrimDeadlinesOnAlertOnlyMode?.()
           }
@@ -919,6 +1082,8 @@ export class Assistant {
             connected: this.api.ready,
             uid: this.store.uid(this.api.account),
           })
+          this.lastPolicyHeartbeat = Date.now()
+          this.mirror?.syncRuntimePolicy?.(next, this.lastPolicyHeartbeat)
           if (next.mode !== prevMode) {
             const nextAccKey =
               next.mode === 'live'

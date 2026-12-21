@@ -4,16 +4,30 @@ import * as http2 from 'node:http2'
 import type { AddressInfo } from 'node:net'
 import * as zlib from 'node:zlib'
 import { WebSocketServer } from 'ws'
-import { H2FetchPool } from '../src/host/h2Transport'
+import {
+  H2FetchPool,
+  H2_INITIAL_STREAM_WINDOW_BYTES,
+  H2_LOCAL_SESSION_WINDOW_BYTES,
+} from '../src/host/h2Transport'
 import { FillRecorder } from '../src/host/fillRecorder'
-import { Feeds } from '../src/market/feeds'
+import {
+  Feeds,
+  http as publicHttp,
+  publicRestTimeoutMs,
+  slimPublicRestUrl,
+} from '../src/market/feeds'
+import { History, initialSettings } from '../src/research/history'
+import { requestLimits } from '../src/shared/requestLimits'
 import { Store } from '../src/host/store'
 import { RiskGuard } from '../src/host/riskGuard'
 import { LiveUmGateway } from '../src/host/autoGateway'
 import { NativeToolCatalog } from '../src/host/catalog'
 import { TradePlanManager } from '../src/host/tradePlan'
+import { WorkspaceMirror } from '../src/host/workspaceMirror'
 import { Assistant, isTransientSnapshotError } from '../src/host/assistant'
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 // Ephemeral localhost-only ECDSA test certificate (SAN: DNS:localhost, IP:127.0.0.1)
 const TEST_KEY = `-----BEGIN PRIVATE KEY-----
@@ -641,9 +655,9 @@ test('[NetCure-5] H2FetchPool 响应体半截断流（服务端 RST_STREAM 与�
   assert.deepEqual(receivedTeValues, ['trailers', undefined])
 
   // 2a) Server sends RST_STREAM mid-body -> res.text() MUST reject with ECONNRESET (never return '{"half": ')
-  const truncRstRes = await pool.fetch(`${baseUrl}/truncate-json-rst`)
   let truncRstErr: any = null
   try {
+    const truncRstRes = await pool.fetch(`${baseUrl}/truncate-json-rst`)
     await truncRstRes.text()
   } catch (e) {
     truncRstErr = e
@@ -653,9 +667,9 @@ test('[NetCure-5] H2FetchPool 响应体半截断流（服务端 RST_STREAM 与�
   assert.equal(isTransientSnapshotError(truncRstErr), true)
 
   // 2b) Proxy / upstream abruptly drops raw TCP socket mid-body (rstCode=0, aborted=false) -> MUST also reject with ECONNRESET!
-  const truncTcpRes = await pool.fetch(`${baseUrl}/truncate-json-tcpdrop`)
   let truncTcpErr: any = null
   try {
+    const truncTcpRes = await pool.fetch(`${baseUrl}/truncate-json-tcpdrop`)
     await truncTcpRes.text()
   } catch (e) {
     truncTcpErr = e
@@ -724,4 +738,582 @@ test('[NetCure-5] H2FetchPool 响应体半截断流（服务端 RST_STREAM 与�
     if (prevNoProxy === undefined) delete process.env.NO_PROXY
     else process.env.NO_PROXY = prevNoProxy
   }
+})
+
+test('[NetCure-6] 开仓行情鲜度时序解耦：Feeds 整表规则优先免 45s MCP 阻塞、6s 短超时回退后置采样、慢快照单次补采且保留 10s 硬风控', async (t) => {
+  const startNow = 1_797_575_490_000
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: startNow })
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-netcure6-'))
+  fs.mkdirSync(path.join(dir, 'strategies', 'um-discretionary-short'), { recursive: true })
+  fs.writeFileSync(path.join(dir, 'strategies', 'um-discretionary-short', 'v8.md'), '# v8 strategy\n')
+  fs.writeFileSync(path.join(dir, 'MEMORY.md'), '# memory\n')
+
+  const catalog = new NativeToolCatalog(JSON.parse(fs.readFileSync('tests/catalog-2.1.json', 'utf8')))
+  const store = new Store(':memory:')
+  store.bindUID('acct-live', '1300089358')
+  const risk = new RiskGuard(store)
+  risk.updateFromPanel(
+    {
+      mode: 'live',
+      cooldownMs: 0,
+      maxLeverage: 5,
+      maxRiskPerTradeUsdt: 35,
+      maxSymbolExposureUsdt: 500,
+      maxTotalExposureUsdt: 900,
+      symbolWhitelist: ['BTCUSDC', 'ETHUSDC', 'SOLUSDC', 'BNBUSDC'],
+      workspacePath: dir,
+    },
+    { connected: true, uid: '1300089358' },
+  )
+  const mirror = new WorkspaceMirror(store, () => dir)
+
+  const makeSymbolInfo = (symbol: string, tickSize: string, stepSize: string) => ({
+    symbol,
+    status: 'TRADING',
+    contractType: 'PERPETUAL',
+    quoteAsset: 'USDC',
+    marginAsset: 'USDC',
+    filters: [
+      { filterType: 'LOT_SIZE', stepSize, minQty: stepSize },
+      { filterType: 'PRICE_FILTER', tickSize },
+      { filterType: 'NOTIONAL', notional: '5' },
+    ],
+  })
+  const fullSymbols = [
+    makeSymbolInfo('BTCUSDC', '0.1', '0.001'),
+    makeSymbolInfo('ETHUSDC', '0.01', '0.001'),
+    makeSymbolInfo('SOLUSDC', '0.01', '0.01'),
+    makeSymbolInfo('BNBUSDC', '0.01', '0.01'),
+  ]
+
+  let feedsAvailable = true
+  let feedsExchangeInfoCalls = 0
+  const feed = new Feeds(store, async (url: string) => {
+    if (url.endsWith('/fapi/v1/exchangeInfo')) {
+      feedsExchangeInfoCalls++
+      if (!feedsAvailable) throw Object.assign(Error('HTTP 451'), { status: 451 })
+      return { symbols: fullSymbols }
+    }
+    return []
+  })
+  ;(feed as any).start = async () => {}
+
+  t.after(() => {
+    feed.stop()
+    if (!store.closed) store.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  let mcpExchangeInfoCalls = 0
+  const mcpExchangeInfoTimeouts: Array<number | undefined> = []
+  let mcpExchangeInfoDelayMs = 45_000
+  let snapshotDelayMs = 20
+  let quoteSamplingTimeLog: number[] = []
+  let forcedStaleAgeMs = 0
+  let preSeededQuoteOffsetMs = 0
+  let orderSeq = 89000
+
+  const api: any = {
+    account: 'acct-live',
+    writable: true,
+    ready: true,
+    catalog,
+    isRateLimited: () => false,
+    read: (name: string, args: any = {}, timeoutMs?: number) =>
+      new Promise((resolve, reject) => {
+        if (name === 'futures_usds.exchangeInformation') {
+          mcpExchangeInfoCalls++
+          mcpExchangeInfoTimeouts.push(timeoutMs)
+          const limit = timeoutMs ?? 130_000
+          if (mcpExchangeInfoDelayMs > limit) {
+            setTimeout(() => reject(Error('MCP error -32001: Request timed out')), limit)
+          } else {
+            setTimeout(() => resolve({ symbols: fullSymbols }), mcpExchangeInfoDelayMs)
+          }
+          return
+        }
+        if (name === 'futures_usds.symbolOrderBookTicker') {
+          setTimeout(() => {
+            const sampleTs = Date.now()
+            quoteSamplingTimeLog.push(sampleTs)
+            const px = args.symbol === 'ETHUSDC' ? 1427.45 : 44831.6
+            const ts = forcedStaleAgeMs > 0 ? sampleTs - forcedStaleAgeMs : sampleTs - preSeededQuoteOffsetMs
+            resolve({ symbol: args.symbol, bidPrice: String(px), askPrice: String(px + 0.1), time: ts })
+          }, 10)
+          return
+        }
+        if (name === 'futures_usds.markPrice') {
+          setTimeout(() => {
+            const sampleTs = Date.now()
+            const px = args.symbol === 'ETHUSDC' ? 1427.09 : 44828.5
+            const ts = forcedStaleAgeMs > 0 ? sampleTs - forcedStaleAgeMs : sampleTs - preSeededQuoteOffsetMs
+            resolve({ symbol: args.symbol, markPrice: String(px), lastFundingRate: '0.0001', time: ts })
+          }, 10)
+          return
+        }
+        if (name === 'futures_usds.symbolConfiguration') {
+          setTimeout(() => resolve([{ symbol: args.symbol, leverage: 5 }]), 10)
+          return
+        }
+        // Account snapshot reads
+        setTimeout(() => {
+          if (name === 'futures_usds.getCurrentPositionMode') resolve({ dualSidePosition: true })
+          else if (name === 'futures_usds.getCurrentMultiAssetsMode') resolve({ multiAssetsMargin: false })
+          else if (name === 'futures_usds.futuresAccountBalanceV3')
+            resolve([{ asset: 'USDC', balance: '238.56', availableBalance: '238.56' }])
+          else resolve([])
+        }, snapshotDelayMs)
+      }),
+    invoke: async (name: string, args: any = {}) => {
+      if (name === 'futures_usds.newOrder') {
+        return {
+          symbol: args.symbol,
+          orderId: ++orderSeq,
+          clientOrderId: args.newClientOrderId,
+          side: args.side,
+          positionSide: args.positionSide || 'SHORT',
+          type: args.type,
+          status: 'NEW',
+          origQty: args.quantity,
+          executedQty: '0',
+          avgPrice: '0',
+          price: args.price || '0',
+          updateTime: Date.now(),
+        }
+      }
+      if (name === 'futures_usds.cancelOrder') {
+        return { symbol: args.symbol, origClientOrderId: args.origClientOrderId, status: 'CANCELED' }
+      }
+      return {}
+    },
+  }
+
+  const liveGw = new LiveUmGateway(api, store, feed, risk)
+  const plans = new TradePlanManager(store, risk, mirror, () => liveGw)
+
+  const drainTimers = async (stepMs: number, steps: number) => {
+    for (let i = 0; i < steps; i++) {
+      await new Promise<void>((r) => setImmediate(r))
+      t.mock.timers.tick(stepMs)
+      await new Promise<void>((r) => setImmediate(r))
+    }
+  }
+
+  // 1) Feeds available + 45s slow MCP exchangeInformation:
+  //    First-attempt BTCUSDC & ETHUSDC openPlan MUST hit Feeds in <100ms, bulk-cache all symbols, and NEVER touch MCP exchangeInformation!
+  const btcOpenPromise = plans.openPlan({
+    symbol: 'BTCUSDC',
+    side: 'SHORT',
+    entryType: 'LIMIT',
+    entryPrice: 44965,
+    quantity: '0.009',
+    leverage: 5,
+    stopLossPrice: 45091,
+    takeProfitPrice: 44680,
+    strategyId: 'um-discretionary-short',
+    strategyVersion: 'v8',
+    thesis: 'First attempt must succeed without 45s MCP exchangeInformation stall',
+  })
+  await drainTimers(25, 6)
+  const btcPlan = await btcOpenPromise
+  assert.equal(btcPlan.status, 'ENTRY_WORKING')
+  assert.equal(mcpExchangeInfoCalls, 0, 'Must use local/HTTP2 Feeds exchangeInfo first instead of 45s MCP exchangeInformation')
+  assert.equal(feedsExchangeInfoCalls, 1)
+
+  // Switching symbol to ETHUSDC reuses bulk-populated rulesCache without another exchangeInfo fetch
+  const ethOpenPromise = plans.openPlan({
+    symbol: 'ETHUSDC',
+    side: 'SHORT',
+    entryType: 'LIMIT',
+    entryPrice: 1429.4,
+    quantity: '0.157',
+    leverage: 5,
+    stopLossPrice: 1438.4,
+    takeProfitPrice: 1412.0,
+    strategyId: 'um-discretionary-short',
+    strategyVersion: 'v8',
+    thesis: 'Bulk rulesCache hit across USDC pairs',
+  })
+  await drainTimers(25, 6)
+  const ethPlan = await ethOpenPromise
+  assert.equal(ethPlan.status, 'ENTRY_WORKING')
+  assert.equal(mcpExchangeInfoCalls, 0)
+  assert.equal(feedsExchangeInfoCalls, 1)
+
+  // Cancel both working plans so symbols are clean for next sub-assertions
+  const cancelBtc = plans.cancelPlan({ planId: btcPlan.planId, reason: 'test cleanup' })
+  await drainTimers(25, 4)
+  await cancelBtc
+  const cancelEth = plans.cancelPlan({ planId: ethPlan.planId, reason: 'test cleanup' })
+  await drainTimers(25, 4)
+  await cancelEth
+
+  // 2) Feeds unavailable (HTTP 451) + cold gateway:
+  //    Falls back to MCP exchangeInformation with explicit 6000ms timeout, coalesces concurrent calls,
+  //    and samples orderbook/markPrice ONLY AFTER symbolRules finishes!
+  feedsAvailable = false
+  const coldFeed = new Feeds(store, async () => {
+    throw Object.assign(Error('HTTP 451'), { status: 451 })
+  })
+  ;(coldFeed as any).start = async () => {}
+  t.after(() => coldFeed.stop())
+
+  const coldGw = new LiveUmGateway(api, store, coldFeed, risk)
+  mcpExchangeInfoDelayMs = 4_500
+  quoteSamplingTimeLog = []
+  const tBeforeCold = Date.now()
+  const concurrentQuotes = Promise.all([coldGw.getMarketQuote('BTCUSDC'), coldGw.getMarketQuote('ETHUSDC')])
+  await drainTimers(500, 11)
+  const [qBtc, qEth] = await concurrentQuotes
+
+  assert.equal(mcpExchangeInfoCalls, 1, 'Concurrent cold symbolRules calls must coalesce into a single MCP request')
+  assert.deepEqual(mcpExchangeInfoTimeouts, [6_000], 'MCP exchangeInformation fallback must enforce 6000ms short timeout')
+  assert.ok(
+    quoteSamplingTimeLog.every((ts) => ts >= tBeforeCold + 4_500),
+    'Orderbook & markPrice must be sampled AFTER symbolRules completes so metadata latency never ages quoteTs',
+  )
+  assert.ok(Date.now() - qBtc.quoteTs < 1_000)
+  assert.ok(Date.now() - qEth.quoteTs < 1_000)
+
+  // 3) Slow getAccountSnapshot (5.5s) dragging an initially 5.0s-old quote past 10s:
+  //    TradePlanManager re-samples getMarketQuote once and passes RiskGuard; genuinely stale quotes (>=10s) still hard-reject!
+  preSeededQuoteOffsetMs = 5_000
+  snapshotDelayMs = 5_500
+  let quoteCallsBefore = quoteSamplingTimeLog.length
+  const slowSnapOpen = plans.openPlan({
+    symbol: 'BTCUSDC',
+    side: 'SHORT',
+    entryType: 'LIMIT',
+    entryPrice: 44965,
+    quantity: '0.009',
+    leverage: 5,
+    stopLossPrice: 45091,
+    takeProfitPrice: 44680,
+    strategyId: 'um-discretionary-short',
+    strategyVersion: 'v8',
+    thesis: 'Slow account snapshot single-shot quote refresh',
+  })
+  // Once initial 5.5s snapshot resolves, clear preSeededQuoteOffsetMs so the 1-shot refresh gets a brand-new 0ms quote
+  await drainTimers(500, 10)
+  preSeededQuoteOffsetMs = 0
+  await drainTimers(500, 4)
+  const recoveredPlan = await slowSnapOpen
+  assert.equal(recoveredPlan.status, 'ENTRY_WORKING')
+  assert.equal(quoteSamplingTimeLog.length - quoteCallsBefore, 2, 'Must re-sample quote once after slow sibling batch')
+
+  const cancelRecovered = plans.cancelPlan({ planId: recoveredPlan.planId, reason: 'cleanup' })
+  await drainTimers(500, 13)
+  await cancelRecovered
+
+  // Genuinely stale upstream quote (12s old at sampling time) MUST still be hard-rejected by RiskGuard!
+  snapshotDelayMs = 20
+  forcedStaleAgeMs = 12_000
+  let rejectedErr: unknown = null
+  const staleOpen = plans
+    .openPlan({
+      symbol: 'BTCUSDC',
+      side: 'SHORT',
+      entryType: 'LIMIT',
+      entryPrice: 44965,
+      quantity: '0.009',
+      leverage: 5,
+      stopLossPrice: 45091,
+      strategyId: 'um-discretionary-short',
+      strategyVersion: 'v8',
+      thesis: 'Authentic stale quote must be blocked',
+    })
+    .catch((e) => {
+      rejectedErr = e
+    })
+  await drainTimers(25, 6)
+  await staleOpen
+  assert.match(String((rejectedErr as Error)?.message || rejectedErr), /超过 10 秒/)
+})
+
+test('[NetCure-7] H2FetchPool 2MB/4MB 接收窗口消除流控瓶颈，超时分层封顶 <=20s，热缓存校验 WS 存活且未登录可查 BREAK 停盘币', async (t) => {
+  // 1) H2FetchPool negotiates 2 MiB stream window & 4 MiB connection local window (tight 4x memory bound, 0 64KB stalls)
+  assert.equal(H2_INITIAL_STREAM_WINDOW_BYTES, 2 * 1024 * 1024)
+  assert.equal(H2_LOCAL_SESSION_WINDOW_BYTES, 4 * 1024 * 1024)
+  let observedPeerInitialStreamWindow = 0
+  let observedPeerMaxSessionWindow = 0
+  const bigBuf = Buffer.alloc(900_000, 0x61) // 900 KB payload per stream (1.8 MB concurrent >> 64 KB RFC default)
+  const server = http2.createSecureServer({ key: TEST_KEY, cert: TEST_CERT })
+  server.on('session', (srvSession) => {
+    srvSession.on('remoteSettings', (settings) => {
+      observedPeerInitialStreamWindow = Number(settings.initialWindowSize ?? 0)
+      observedPeerMaxSessionWindow = Math.max(
+        observedPeerMaxSessionWindow,
+        Number(srvSession.state.remoteWindowSize ?? 0),
+      )
+    })
+    srvSession.on('frameError', () => {})
+  })
+  server.on('stream', (stream, headers) => {
+    stream.on('error', () => {})
+    observedPeerMaxSessionWindow = Math.max(
+      observedPeerMaxSessionWindow,
+      Number(stream.session?.state.remoteWindowSize ?? 0),
+    )
+    const p = String(headers[':path'] || '')
+    stream.respond({ ':status': 200, 'content-type': 'application/json' })
+    stream.end(JSON.stringify({ path: p, size: bigBuf.length, blob: bigBuf.toString('utf8') }))
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+  const pool = new H2FetchPool({
+    tlsOptions: { ca: TEST_CERT },
+    ignoreGlobalFetchMock: true,
+  })
+  t.after(() => {
+    pool.close()
+    server.close()
+  })
+
+  const [r1, r2] = await Promise.all([
+    pool.fetch(`https://127.0.0.1:${port}/spot/exchangeInfo`).then((r) => r.json()),
+    pool.fetch(`https://127.0.0.1:${port}/spot/ticker24hr`).then((r) => r.json()),
+  ])
+  assert.equal(r1.size, 900_000)
+  assert.equal(r2.size, 900_000)
+  assert.equal(observedPeerInitialStreamWindow, H2_INITIAL_STREAM_WINDOW_BYTES)
+  assert.ok(
+    observedPeerMaxSessionWindow >= H2_LOCAL_SESSION_WINDOW_BYTES - 2_000_000,
+    `Expected peer session window near 4 MiB, got ${observedPeerMaxSessionWindow}`,
+  )
+
+  // 2) Timeout tiering caps 4-host Spot blackhole at 20s (bulk) / 15.5s (lightweight) and UM at 8s / 5s
+  assert.equal(publicRestTimeoutMs('https://data-api.binance.vision/api/v3/exchangeInfo', true), 8000)
+  assert.equal(publicRestTimeoutMs('https://api1.binance.com/api/v3/exchangeInfo', false), 4000)
+  assert.equal(
+    8000 + 3 * publicRestTimeoutMs('https://api1.binance.com/api/v3/ticker/24hr', false),
+    20_000,
+    '4-host Spot bulk fallback worst-case timeout must cap at 20s',
+  )
+  assert.equal(publicRestTimeoutMs('https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol=BTCUSDT', true), 5000)
+  assert.equal(publicRestTimeoutMs('https://api1.binance.com/api/v3/ticker/bookTicker?symbol=BTCUSDT', false), 3500)
+  assert.equal(
+    5000 + 3 * publicRestTimeoutMs('https://api1.binance.com/api/v3/depth?symbol=BTCUSDT&limit=20', false),
+    15_500,
+    '4-host Spot single-symbol lightweight fallback worst-case timeout must cap at 15.5s (<30s poll cycle)',
+  )
+  assert.equal(publicRestTimeoutMs('https://fapi.binance.com/fapi/v1/exchangeInfo', true), 8000)
+  assert.equal(publicRestTimeoutMs('https://fapi.binance.com/fapi/v1/depth?symbol=BTCUSDC&limit=20', true), 5000)
+
+  // 3) slimPublicRestUrl + publicHttp + History.pairs('spot') slim Spot full-market payloads & support api4 fallback
+  assert.equal(
+    slimPublicRestUrl('https://data-api.binance.vision/api/v3/exchangeInfo'),
+    'https://data-api.binance.vision/api/v3/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false',
+  )
+  assert.equal(
+    slimPublicRestUrl('https://api4.binance.com/api/v3/ticker/24hr'),
+    'https://api4.binance.com/api/v3/ticker/24hr?symbolStatus=TRADING',
+  )
+  assert.equal(
+    slimPublicRestUrl('https://data-api.binance.vision/api/v3/ticker/24hr?symbol=BTCUSDT'),
+    'https://data-api.binance.vision/api/v3/ticker/24hr?symbol=BTCUSDT',
+  )
+  assert.equal(
+    slimPublicRestUrl('https://fapi.binance.com/fapi/v1/exchangeInfo'),
+    'https://fapi.binance.com/fapi/v1/exchangeInfo',
+  )
+
+  const seenWireUrls: string[] = []
+  const fetchMock = t.mock.method(globalThis, 'fetch', async (input: any) => {
+    const u = String(input)
+    seenWireUrls.push(u)
+    if (
+      u.startsWith('https://data-api.binance.vision/') ||
+      u.startsWith('https://api1.binance.com/') ||
+      u.startsWith('https://api3.binance.com/')
+    ) {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    }
+    return new Response(
+      JSON.stringify({
+        symbols: [
+          { symbol: 'BTCUSDT', status: 'TRADING', quoteAsset: 'USDT', baseAsset: 'BTC', filters: [] },
+          { symbol: 'ETHUSDC', status: 'TRADING', quoteAsset: 'USDC', baseAsset: 'ETH', filters: [] },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  })
+
+  const store = new Store(':memory:')
+  t.after(() => store.close())
+  const limits = requestLimits(store)
+  const fallbackRes = await publicHttp('https://data-api.binance.vision/api/v3/exchangeInfo', limits)
+  assert.equal(fallbackRes.symbols.length, 2)
+  assert.deepEqual(seenWireUrls, [
+    'https://data-api.binance.vision/api/v3/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false',
+    'https://api1.binance.com/api/v3/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false',
+    'https://api3.binance.com/api/v3/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false',
+    'https://api4.binance.com/api/v3/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false',
+  ])
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'netcure7-hist-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  let histUrl = ''
+  const hist = new History(
+    initialSettings(tmpDir),
+    [],
+    undefined,
+    (async (input: any) => {
+      histUrl = String(input)
+      return new Response(
+        JSON.stringify({
+          symbols: [{ symbol: 'BTCUSDT', status: 'TRADING', quoteAsset: 'USDT' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof globalThis.fetch,
+    limits,
+  )
+  try {
+    const pairs = await hist.pairs('spot', 'USDT')
+    assert.deepEqual(pairs, ['BTCUSDT'])
+    assert.equal(
+      histUrl,
+      'https://data-api.binance.vision/api/v3/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false',
+    )
+  } finally {
+    hist.close()
+  }
+  fetchMock.mock.restore()
+
+  // 4) Warm background Feeds.refresh('spot', true) requires WS stream healthy, preserves bgBlocked 451,
+  //    and unauthenticated preview('spot', 'HALTEDUSDT') falls back cleanly to ?symbol=HALTEDUSDT!
+  let spotRestMode: 'timeout' | 'ok' | '451' = 'timeout'
+  const queriedUrls: string[] = []
+  const feed = new Feeds(store, async (url) => {
+    queriedUrls.push(url)
+    if (spotRestMode === 'timeout') {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    }
+    if (spotRestMode === '451') {
+      throw Object.assign(Error('HTTP 451 · 当前网络或地区不支持该端点'), { status: 451 })
+    }
+    if (url.endsWith('/exchangeInfo?symbol=HALTEDUSDT')) {
+      return {
+        symbols: [
+          {
+            symbol: 'HALTEDUSDT',
+            status: 'BREAK',
+            quoteAsset: 'USDT',
+            baseAsset: 'HALTED',
+            quoteAssetPrecision: 8,
+            filters: [
+              { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+              { filterType: 'LOT_SIZE', minQty: '1', stepSize: '1' },
+              { filterType: 'NOTIONAL', minNotional: '5' },
+            ],
+          },
+        ],
+      }
+    }
+    if (url.endsWith('/exchangeInfo')) {
+      return {
+        symbols: [
+          {
+            symbol: 'BTCUSDT',
+            status: 'TRADING',
+            quoteAsset: 'USDT',
+            baseAsset: 'BTC',
+            quoteAssetPrecision: 8,
+            filters: [
+              { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+              { filterType: 'LOT_SIZE', minQty: '0.00001', stepSize: '0.00001' },
+            ],
+          },
+        ],
+      }
+    }
+    return [
+      {
+        symbol: 'BTCUSDT',
+        lastPrice: '85000',
+        quoteVolume: '1000000',
+        priceChangePercent: '1.2',
+        highPrice: '86000',
+        lowPrice: '84000',
+        closeTime: Date.now(),
+      },
+    ]
+  })
+  const mockSpotSocket: any = { last: Date.now(), close: () => {} }
+  ;(feed as any).sockets.spot = [mockSpotSocket]
+  ;(feed as any).done = true // avoid opening live public WS in unit test
+  ;(feed as any).started.spot = true
+  ;(feed as any).latestTicker.spot = Date.now()
+  t.after(() => feed.stop())
+
+  // Cold boot failure (updated.spot === 0) MUST surface errors.spot immediately even if WS socket exists
+  await assert.rejects(feed.refresh('spot', true), /timeout/)
+  assert.match((feed as any).errors.spot, /timeout/)
+
+  // Initial recovery clears errors.spot and warms updated.spot
+  spotRestMode = 'ok'
+  ;(feed as any).done = false
+  ;(feed as any).started.spot = false // avoid spawning minute kline WS during test
+  await feed.refresh('spot', false)
+  ;(feed as any).done = true
+  assert.equal((feed as any).errors.spot, '')
+  assert.ok((feed as any).updated.spot > 0)
+
+  // Unauthenticated preview('spot', ...) on active TRADING pair hits cached bulk table (0 extra calls),
+  // whereas halted BREAK pair ('HALTEDUSDT') seamlessly queries single-symbol ?symbol=HALTEDUSDT!
+  const offlineApi: any = { account: '', writable: false, catalog: null, read: async () => ({}), invoke: async () => ({}) }
+  queriedUrls.length = 0
+  const activePreview = await feed.preview('spot', 'BTCUSDT', offlineApi)
+  assert.equal(activePreview.symbol, 'BTCUSDT')
+  assert.equal(queriedUrls.length, 0, 'Active TRADING pair preview must reuse warm bulk exchangeInfo cache')
+  const haltedPreview = await feed.preview('spot', 'HALTEDUSDT', offlineApi)
+  assert.equal(haltedPreview.symbol, 'HALTEDUSDT')
+  assert.equal(haltedPreview.minQty, '1')
+  assert.deepEqual(queriedUrls, ['https://data-api.binance.vision/api/v3/exchangeInfo?symbol=HALTEDUSDT'])
+
+  // Single transient background timeout while WS stream is healthy keeps errors.spot === ''
+  mockSpotSocket.last = Date.now()
+  feed.evictCache('/api/v3/')
+  spotRestMode = 'timeout'
+  await assert.rejects(feed.refresh('spot', true), /timeout/)
+  assert.equal((feed as any).errors.spot, '', 'Warm background transient timeout with healthy WS must NOT flash partial banner')
+
+  // True network outage (WS ALSO disconnected/stale >= 45s) MUST surface errors.spot immediately (so maintain backs off to 60s!)
+  mockSpotSocket.last = Date.now() - 50_000
+  feed.evictCache('/api/v3/')
+  await assert.rejects(feed.refresh('spot', true), /timeout/)
+  assert.match((feed as any).errors.spot, /timeout/, 'True disconnect (unhealthy WS) must immediately surface error and back off')
+
+  // Recover to warm + healthy WS, then trigger 451 on a single-symbol endpoint so bgBlocked caches the 451 ->
+  // subsequent background refresh hitting bgBlocked cache MUST preserve status=451 and surface immediately!
+  mockSpotSocket.last = Date.now()
+  feed.evictCache('/api/v3/')
+  spotRestMode = 'ok'
+  ;(feed as any).done = false
+  await feed.refresh('spot', false)
+  ;(feed as any).done = true
+  assert.equal((feed as any).errors.spot, '')
+
+  spotRestMode = '451'
+  await assert.rejects(feed.get('https://data-api.binance.vision/api/v3/depth?symbol=BTCUSDT&limit=5', 1000, false), /451/)
+  feed.evictCache('/api/v3/')
+  await assert.rejects(feed.refresh('spot', true), /451/)
+  assert.match((feed as any).errors.spot, /451/, 'Cached bgBlocked 451 must retain status=451 and surface in background refresh')
+
+  // Reset to warm + healthy WS, then age updated.spot past 5 minutes -> persistent background timeout MUST surface
+  ;(feed as any).bgBlocked.clear()
+  feed.evictCache('/api/v3/')
+  spotRestMode = 'ok'
+  ;(feed as any).done = false
+  await feed.refresh('spot', false)
+  ;(feed as any).done = true
+  assert.equal((feed as any).errors.spot, '')
+  ;(feed as any).updated.spot = Date.now() - 301_000
+  feed.evictCache('/api/v3/')
+  spotRestMode = 'timeout'
+  await assert.rejects(feed.refresh('spot', true), /timeout/)
+  assert.match((feed as any).errors.spot, /timeout/, 'Stale >=5m background failure must surface error')
 })

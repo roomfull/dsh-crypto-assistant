@@ -228,7 +228,7 @@ export async function marketInfo(api: Gateway, v: Venue, symbol: string) {
   let cached = perApi.get(cacheKey)
   if (!cached || cached.until <= now) {
     const promise = (
-      v === 'spot' ? api.read('spot.exchangeInfo', { symbol }) : api.read(v + '.exchangeInformation')
+      v === 'spot' ? api.read('spot.exchangeInfo', { symbol }, 8_000) : api.read(v + '.exchangeInformation', {}, 8_000)
     ).catch((e) => {
       if (perApi!.get(cacheKey)?.promise === promise) perApi!.delete(cacheKey)
       throw e

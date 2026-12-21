@@ -64,11 +64,15 @@ function shouldBypassForEnvProxy(url: URL): boolean {
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 const NON_H2_CACHE_TTL_MS = 30 * 60_000
+export const H2_INITIAL_STREAM_WINDOW_BYTES = 2 * 1024 * 1024
+export const H2_LOCAL_SESSION_WINDOW_BYTES = 4 * 1024 * 1024
 
 export type H2PoolOptions = {
   pingIntervalMs?: number
   pingTimeoutMs?: number
   connectTimeoutMs?: number
+  initialWindowSize?: number
+  localWindowSize?: number
   tlsOptions?: tls.ConnectionOptions
   /** Used in unit tests to exercise H2 transport even if globalThis.fetch was mocked elsewhere. */
   ignoreGlobalFetchMock?: boolean
@@ -146,6 +150,8 @@ export class H2FetchPool {
   private readonly pingIntervalMs: number
   private readonly pingTimeoutMs: number
   private readonly connectTimeoutMs: number
+  private readonly initialWindowSize: number
+  private readonly localWindowSize: number
   private readonly tlsOptions?: tls.ConnectionOptions
   private readonly ignoreGlobalFetchMock: boolean
   private closed = false
@@ -159,6 +165,8 @@ export class H2FetchPool {
     this.pingIntervalMs = opts.pingIntervalMs ?? 25_000
     this.pingTimeoutMs = opts.pingTimeoutMs ?? 8_000
     this.connectTimeoutMs = opts.connectTimeoutMs ?? 12_000
+    this.initialWindowSize = opts.initialWindowSize ?? H2_INITIAL_STREAM_WINDOW_BYTES
+    this.localWindowSize = opts.localWindowSize ?? H2_LOCAL_SESSION_WINDOW_BYTES
     this.tlsOptions = opts.tlsOptions
     this.ignoreGlobalFetchMock = opts.ignoreGlobalFetchMock === true
   }
@@ -290,9 +298,10 @@ export class H2FetchPool {
       let sourceStream: Readable = req
 
       req.once('end', () => {
+        // Note: In Node `http2`, when `HEADERS` + short `DATA(END_STREAM)` arrive in one TLS record while the JS thread
+        // is busy, nghttp2 marks the individual stream `req.closed = true` (`NGHTTP2_NO_ERROR`) before `Readable` finishes
+        // draining buffered chunks to `'end'`. Check `req.aborted`, `req.rstCode`, and `managed.session` health instead!
         if (
-          !req.closed &&
-          !req.destroyed &&
           !req.aborted &&
           (!req.rstCode || req.rstCode === http2.constants.NGHTTP2_NO_ERROR) &&
           !managed.evicted &&
@@ -693,6 +702,16 @@ export class H2FetchPool {
 
         const session = http2.connect(origin, {
           createConnection: () => socket,
+          settings: {
+            initialWindowSize: this.initialWindowSize,
+          },
+        })
+        session.once('connect', () => {
+          try {
+            if (!session.closed && !session.destroyed && this.localWindowSize > 65_535) {
+              session.setLocalWindowSize(this.localWindowSize)
+            }
+          } catch {}
         })
 
         const managed: ManagedSession = {

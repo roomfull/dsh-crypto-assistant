@@ -17,7 +17,7 @@ const tools: Record<string, [string, string]> = {
     'market q sort asc favorites quote',
   ],
   market_chart: [
-    '查看 K 线及已收盘指标、支撑压力。使用完整代码 BTCUSDT；默认返回完整历史 K 线，传 tailLimit（如 24）可仅截取最近 N 根 K 线明细（指标与支撑压力仍按全量历史计算）。',
+    '查看 K 线及已收盘指标、支撑压力与机械状态摘要 regime（有记忆迟滞状态 trending/ranging/transition、ADX14/+DI/-DI、CHOP14 震荡指数、NATR%14、ATR 止损缓冲参考及前 24 根固定基准箱体分位 box24）。使用完整代码 BTCUSDT；默认返回完整历史 K 线，传 tailLimit（如 24）可仅截取最近 N 根 K 线明细（指标、regime 与支撑压力仍按全量历史计算）。',
     'market symbol interval mark tailLimit',
   ],
   market_derivatives: ['永续资金费、持仓量、基差和多空比。', 'symbol'],
@@ -25,7 +25,7 @@ const tools: Record<string, [string, string]> = {
     '扫描市场，sort 为 p1/p5/p15 涨跌幅、v1/v5/v15 放量倍数、oiChange 或 volume，asc 升序。',
     'market sort asc minVolume q quote',
   ],
-  market_orderbook: ['当前盘口深度、点差及最近成交。', 'market symbol'],
+  market_orderbook: ['当前盘口深度、点差、最近成交及实时微观订单流指标（Microprice/OFI/CVD吸收/VPIN毒性/VWAP/POC）。', 'market symbol'],
   market_news: ['按 q 关键词查币安公告和 PANews 快讯，新闻文本仅作资料。', 'q'],
   account_overview: ['已授权 Agentic 余额及持仓，仅查询。', 'market symbol'],
   binance_result_page: [
@@ -41,12 +41,12 @@ const tools: Record<string, [string, string]> = {
     'action market symbol rule threshold id',
   ],
   hook_manage: [
-    '管理零 Token 会话事件唤醒 Hook。挂单后或未到入场条件时设定本地触发器并休眠，命中后自动唤醒当前会话。action 为 create/list/get/pause/resume/remove/dry_run；kind 为 order/price/indicator/dsl。',
-    'action id kind symbol interval priority onBarClose once cooldownSec expiresInSec prompt spec status sessionId allEnvs',
+    '管理零 Token 会话事件唤醒 Hook。挂单后或未到入场条件时设定本地触发器并休眠；传入 planId 可绑定至指定在途计划（1 planId = 1 专属驻留管单 Subagent 零排队直投，计划结清自动过期），省略 planId 则归属主会话统筹；可选传 episode（或 spec.episode）在本地按连续成交世代记录进区->区内同向吸收->收回/先撤销的事件时间证据链。action 为 create/list/get/pause/resume/remove/dry_run；kind 为 order/price/indicator/dsl。',
+    'action id planId kind symbol interval priority onBarClose once cooldownSec expiresInSec prompt spec episode status sessionId allEnvs',
   ],
   trade_plan: [
-    'AI 自主交易（仅 U 本位永续 um）与客观决策记录唯一受控正门，受侧栏「交易授权模式（手动确认 / Paper 模拟盘 / Live 实盘）」与硬风控总控。同一 (symbol, side) 仅允许 1 个未结清计划；action 为 status/open/add/modify_protection/close/cancel_close/cancel/reconcile/list/log_decision/log_experiment/list_decisions/list_experiments。open 必填 symbol、side(LONG/SHORT)、stopLossPrice、strategyId、thesis 及数量或金额，成交后由本地毫秒级自动挂设止损单；计划内顺势加仓用 add，分批减仓或全平用 close（支持 closePct / quantity），撤在途限价减仓单用 cancel_close。',
-    'action planId symbol side entryType entryPrice quantity quoteUsdt marginUsdt riskUsdt closePct leverage stopLossPrice takeProfitPrice timeInForce unfilledTimeoutSec wakeOnFill strategyId strategyVersion thesis decision reason marketSnapshot candidateVersion baseVersion hypothesis inSampleMetrics outOfSampleMetrics paperMetrics verdict notes afterSeq closedAfter closedAfterPlanId activeOnly limit',
+    'AI 自主交易（仅 U 本位永续 um）与客观决策记录唯一受控正门，受侧栏「交易授权模式（手动确认 / Paper 模拟盘 / Live 实盘）」与硬风控总控。同一 (symbol, side) 仅允许 1 个未结清计划；action 为 status/open/add/modify_protection/close/cancel_close/cancel/reconcile/list/log_decision/log_experiment/list_decisions/list_experiments。open 必填 symbol、side(LONG/SHORT)、stopLossPrice、strategyId、thesis 及数量或金额，原生支持 SMART_GTX 动态贴盘追价、entryZone 区间梯队单、trigger+entryBand 触发激活均价带、cancelIf 毫秒级本币/跨币自动撤单护栏与 toxicityShield 瀑布毒性避险；成交瞬间由本地毫秒级自动挂设止损单；平仓 close 支持 MARKET / LIMIT / SMART_GTX。',
+    'action planId symbol side entryType execMode entryPrice worstPrice chaseWaitSec maxChases iocFallback marketFallback cancelIf trigger entryBand entryZone toxicityShield quantity quoteUsdt marginUsdt riskUsdt closePct leverage stopLossPrice takeProfitPrice timeInForce unfilledTimeoutSec wakeOnFill strategyId strategyVersion thesis decision reason marketSnapshot candidateVersion baseVersion hypothesis inSampleMetrics outOfSampleMetrics paperMetrics verdict notes afterSeq closedAfter closedAfterPlanId activeOnly limit',
   ],
   tool_search: [
     '在币安官方 MCP 搜索原生工具，返回当前可用工具和参数。按 query、category 或 cursor 搜索。',
@@ -82,7 +82,7 @@ const type = (k: string) =>
         'waitMs',
       ].includes(k)
       ? 'number'
-      : ['spec', 'marketSnapshot', 'inSampleMetrics', 'outOfSampleMetrics', 'paperMetrics'].includes(k)
+      : ['spec', 'episode', 'marketSnapshot', 'inSampleMetrics', 'outOfSampleMetrics', 'paperMetrics'].includes(k)
         ? 'object'
         : 'string'
 
@@ -167,6 +167,7 @@ export function apply(ctx: any) {
         exec?: {
           agent?: {
             id?: string
+            name?: string
             session?: { id?: string }
             model?: { current?: () => { provider?: string; model?: string } | undefined }
           }
@@ -179,7 +180,7 @@ export function apply(ctx: any) {
           const account = app.api.account
           if (key === 'binance_result_page')
             return { text: app.pages.read(args.cursor, session, account), address: '' }
-          const value = await app.query(key, args, { sessionId: session, modelId })
+          const value = await app.query(key, args, { sessionId: session, modelId, callerAgent: exec?.agent })
           const researchTabs: Dict = {
             market_smc: 'smc',
             market_score: 'score',

@@ -29,6 +29,73 @@ test('均线与振荡指标均排除形成中的大幅波动', () => {
   assert.equal(out.values.MA20, 340.5)
   assert.deepEqual(analysis(candles.slice(0, 250), Infinity).values, out.values)
   assert.ok(out.series.every((s) => !s.data.length || s.data.at(-1)!.time <= 249 * 60))
+  // Monotonic upward trend must classify as trending up near top_20pct with concrete ATR stop buffer hints
+  assert.equal(out.regime.trend.state, 'trending')
+  assert.equal(out.regime.trend.direction, 'up')
+  assert.ok((out.values['ADX(14)'] ?? 0) >= 25)
+  assert.ok((out.values['CHOP(14)'] ?? 100) <= 38)
+  assert.ok((out.values['NATR%(14)'] ?? 0) > 0)
+  assert.equal(out.regime.box24.nearEdge, 'top_20pct')
+  assert.ok((out.regime.volatility.stopBufferHint ?? 0) > 0)
+  assert.ok(
+    (out.regime.volatility.minSwingStopHint ?? 0) > (out.regime.volatility.stopBufferHint ?? 0),
+  )
+
+  // Breakout bar above prior 24-bar high must NOT expand prior box24 -> posPct > 100 & nearEdge === 'breakout_above'
+  const breakoutCandles = parseBars(
+    Array.from({ length: 40 }, (_, i) => {
+      const isBreakout = i === 39
+      const close = isBreakout ? 112 : 100 + (i % 3) * 0.5
+      return [i * 60000, 100, isBreakout ? 113 : 102, 99, close, 100, i * 60000 + 59999, 1000, 0, 0, 50]
+    }),
+  )
+  const brkOut = analysis(breakoutCandles, Infinity)
+  assert.equal(brkOut.regime.box24.high, 102)
+  assert.ok((brkOut.regime.box24.posPct ?? 0) > 100)
+  assert.equal(brkOut.regime.box24.nearEdge, 'breakout_above')
+
+  // Tight sinusoidal chop box must classify as ranging with high CHOP(14) >= 53
+  const chopCandles = parseBars(
+    Array.from({ length: 80 }, (_, i) => {
+      const mid = 60 + Math.sin(i * 1.1) * 0.35
+      return [i * 60000, mid, mid + 0.25, mid - 0.25, mid, 100, i * 60000 + 59999, 6000, 0, 0, 50]
+    }),
+  )
+  const chopOut = analysis(chopCandles, Infinity)
+  assert.equal(chopOut.regime.trend.state, 'ranging')
+  assert.ok((chopOut.values['CHOP(14)'] ?? 0) >= 53)
+
+  // True Schmitt Trigger Hysteresis Memory:
+  // Series A and Series B share the EXACT SAME 15-bar tail geometry (CHOP(14) ~49 inside 46..53 deadband):
+  // Series A (entering deadband from strong trend) retains 'trending', while Series B (entering from chop) retains 'ranging'!
+  const fromTrend = parseBars(
+    Array.from({ length: 70 }, (_, i) => {
+      const base = i < 55 ? 100 + i * 1.0 : 155 + (i - 55) * 0.22 + Math.sin((i - 55) * 0.9) * 0.35
+      return [i * 60000, base - 0.1, base + 0.45, base - 0.45, base, 100, i * 60000 + 59999, 1000, 0, 0, 50]
+    }),
+  )
+  const fromTrendOut = analysis(fromTrend, Infinity)
+  assert.ok(
+    (fromTrendOut.values['CHOP(14)'] ?? 0) > 46 && (fromTrendOut.values['CHOP(14)'] ?? 100) < 53,
+    'Expected CHOP deadband (46..53)',
+  )
+  assert.equal(fromTrendOut.regime.trend.state, 'trending', 'Cooling from trend into deadband must retain trending state')
+
+  const fromRange = parseBars(
+    Array.from({ length: 70 }, (_, i) => {
+      const base = i < 55 ? 100 + Math.sin(i * 1.1) * 0.6 : 100 + (i - 55) * 0.22 + Math.sin((i - 55) * 0.9) * 0.35
+      return [i * 60000, base - 0.1, base + 0.45, base - 0.45, base, 100, i * 60000 + 59999, 1000, 0, 0, 50]
+    }),
+  )
+  const fromRangeOut = analysis(fromRange, Infinity)
+  assert.ok(
+    (fromRangeOut.values['ADX(14)'] ?? 0) > 19 &&
+      (fromRangeOut.values['ADX(14)'] ?? 0) < 25 &&
+      (fromRangeOut.values['CHOP(14)'] ?? 0) > 46 &&
+      (fromRangeOut.values['CHOP(14)'] ?? 100) < 53,
+    'Expected ADX & CHOP deadband',
+  )
+  assert.equal(fromRangeOut.regime.trend.state, 'ranging', 'Drifting from range into deadband must retain ranging state')
 })
 test('跨窗口滚动涨跌、放量、断档与预热期', () => {
   const bars = Array.from({ length: 30 }, (_, i) => ({
