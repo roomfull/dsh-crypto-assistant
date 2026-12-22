@@ -50,7 +50,7 @@
 固定版本、免编译，且完全跳过安装期脚本执行（含模拟盘旧表 `update_time → updated_at` 与早期持仓 `created_at` 自动无损迁移，无需重置模拟盘；升级前建议先备份本地数据库）：
 
 ```sh
-dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.3.4/dsh-crypto-assistant-3.3.4.tgz --ignore-scripts
+dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.3.5/dsh-crypto-assistant-3.3.5.tgz --ignore-scripts
 ```
 
 ### 方式二：直接从 GitHub 仓库一键安装

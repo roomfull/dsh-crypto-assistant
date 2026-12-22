@@ -351,6 +351,42 @@ export class WorkspaceMirror {
     } catch {}
   }
 
+  /**
+   * Synchronizes an exported wakeup row in `records/wakeups.jsonl` in-place by `id` when `hook_outbox`
+   * coalesces pending items or transitions to a terminal status (`delivered` / `dead_letter` / `paused_*`),
+   * preserving a strict 1-row-per-outbox-id invariant while keeping offline logs accurate.
+   */
+  syncWakeupRow(row: Dict) {
+    const dir = this.recordsDir()
+    if (!dir) return
+    try {
+      const clean = this.normalizeForFile('wakeups.jsonl', row)
+      const targetId = String(clean.id || '')
+      if (!targetId) return
+      const filePath = join(dir, 'wakeups.jsonl')
+      if (!existsSync(filePath)) {
+        appendFileSync(filePath, JSON.stringify(clean) + '\n', { mode: 0o600 })
+        return
+      }
+      const rawLines = readFileSync(filePath, 'utf8')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+      let replaced = false
+      const nextLines = rawLines.map((line) => {
+        try {
+          const parsed = JSON.parse(line)
+          if (String(parsed?.id || '') === targetId) {
+            replaced = true
+            return JSON.stringify(clean)
+          }
+        } catch {}
+        return line
+      })
+      if (!replaced) nextLines.push(JSON.stringify(clean))
+      writeFileSync(filePath, nextLines.join('\n') + '\n', { mode: 0o600 })
+    } catch {}
+  }
+
   rebuildAll() {
     const dir = this.recordsDir()
     if (!dir) return { rebuilt: false, reason: '工作区目录不存在或未绑定' }

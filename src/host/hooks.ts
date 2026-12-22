@@ -1272,10 +1272,11 @@ export class HookEngine {
     }
 
     // phase === 'protected': resting order asynchronously filled -> verify holding-phase `planId` TRADE hooks exist!
-    // Pre-fill hooks created earlier than `lastProtectedAt - 2000` (e.g. "cancel if price hits target before fill") do NOT count
-    // as holding-phase hooks, so the Plan Subagent is still woken to transition monitoring into holding mode.
+    // Anchor against immutable `firstFillAt` (falling back to `lastProtectedAt` only for legacy rows without tcaMetrics)
+    // so subsequent ladder slice fills or V12 second-leg `add` fills refreshing `lastProtectedAt` NEVER falsely re-fire bootstrap!
+    const holdingPhaseAnchorAt = plan.tcaMetrics?.firstFillAt || plan.lastProtectedAt
     const hasFreshHoldingHook = activePlanHooks.some(
-      (h) => !plan.lastProtectedAt || h.createdAt >= plan.lastProtectedAt - 2000,
+      (h) => !holdingPhaseAnchorAt || h.createdAt >= holdingPhaseAnchorAt - 2000,
     )
     if (hasFreshHoldingHook) return false
 
@@ -2992,6 +2993,7 @@ export class HookEngine {
             JSON.stringify(summaries),
             String(pending.id),
           )
+        this.syncMirroredOutboxRow(String(pending.id))
         return
       }
     }
@@ -3079,6 +3081,17 @@ export class HookEngine {
       createdAt: now,
       deliveredAt,
     })
+  }
+
+  private syncMirroredOutboxRow(id: string) {
+    try {
+      const row = this.store.db
+        .prepare(
+          `SELECT id, message_id, env, priority, summary, status, created_at, delivered_at FROM hook_outbox WHERE id=?`,
+        )
+        .get(id) as Dict | undefined
+      if (row) this.mirror.syncWakeupRow(row)
+    } catch {}
   }
 
   async tick(now = Date.now()): Promise<void> {
@@ -3799,6 +3812,7 @@ export class HookEngine {
           `UPDATE hook_outbox SET status='paused_env', last_error='交易环境已切换，取消跨环境唤醒投递' WHERE id=?`,
         )
         .run(id)
+      this.syncMirroredOutboxRow(id)
       return
     }
 
@@ -3823,12 +3837,14 @@ export class HookEngine {
           this.store.db
             .prepare(`UPDATE hook_outbox SET status='paused_archived', last_error='目标会话已归档' WHERE id=?`)
             .run(id)
+          this.syncMirroredOutboxRow(id)
           return
         }
       } else {
         this.store.db
           .prepare(`UPDATE hook_outbox SET status='paused_archived', last_error='目标会话已归档' WHERE id=?`)
           .run(id)
+        this.syncMirroredOutboxRow(id)
         return
       }
     }
@@ -3869,6 +3885,7 @@ export class HookEngine {
             this.store.db
               .prepare(`UPDATE hook_outbox SET status='delivered', delivered_at=?, last_error='' WHERE id=?`)
               .run(deliveredAt, id)
+            this.syncMirroredOutboxRow(id)
             return
           }
           // `subRes.delivered === false` (no host subagents service or plan missing) -> fall through to Lead delivery!
@@ -3995,6 +4012,7 @@ export class HookEngine {
       this.store.db
         .prepare(`UPDATE hook_outbox SET status='delivered', delivered_at=?, last_error='' WHERE id=?`)
         .run(deliveredAt, id)
+      this.syncMirroredOutboxRow(id)
     } catch (err) {
       if (this.stopped) return
       const attempts = Number(row.attempts ?? 0) + 1
@@ -4004,6 +4022,7 @@ export class HookEngine {
           this.store.db
             .prepare(`UPDATE hook_outbox SET status='dead_letter', attempts=?, last_error=? WHERE id=?`)
             .run(attempts, errText, id)
+          this.syncMirroredOutboxRow(id)
         } else {
           const backoffMs = Math.min(60_000, 1500 * 2 ** Math.min(6, attempts - 1))
           this.store.db
