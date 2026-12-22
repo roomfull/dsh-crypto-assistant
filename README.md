@@ -50,7 +50,7 @@
 固定版本、免编译，且完全跳过安装期脚本执行（含模拟盘旧表 `update_time → updated_at` 与早期持仓 `created_at` 自动无损迁移，无需重置模拟盘；升级前建议先备份本地数据库）：
 
 ```sh
-dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.3.3/dsh-crypto-assistant-3.3.3.tgz --ignore-scripts
+dsh plugin --profile desktop add https://github.com/roomfull/dsh-crypto-assistant/releases/download/v3.3.4/dsh-crypto-assistant-3.3.4.tgz --ignore-scripts
 ```
 
 ### 方式二：直接从 GitHub 仓库一键安装
@@ -147,7 +147,7 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 
 ## 源码构建与自动化验证
 
-3.3.3 新增实时订单流微观结构引擎 `MicrostructureEngine`（Stoikov 微观价、OFI、CVD/多空吸收识别、VPIN 毒性流、1h/4h VWAP 与成交密集区，含跨断流 61s 新世代 `epoch*` 与滚动 5m 指标无歧义对齐）、`market_chart` 有记忆迟滞机械状态摘要 `regime`（`trending / ranging / transition`、ADX14、CHOP14、NATR%14 与 `box24`）、`trade_plan` 五大量化执行原语（`SMART_GTX` 动态贴盘追价、`entryZone` 区间梯队单、`trigger + entryBand` 双向防误触扫低收回/突破均价带、`cancelIf` 毫秒级本币与跨币撤单护栏、`toxicityShield` VPIN 瀑布暂撤避险）、`hook_manage` 按 `planId` 1:1 专属驻留管单 Subagent 并发直投与 `episode` 亚秒级密封事件时间证据链（隔离标记价与真实成交价、进区前旧吸收不沿用、撤销不复活），以及工作区脱敏运行策略镜像；完整包含 3.2.10–3.2.14 实盘多笔分片成交/`avgPrice="0.00000"` 回查对账、`CLOSED` 迟到回执盈亏修正、`Decimal` 精确费率累加与 HTTP/2 流控扩容。以下命令用于本地构建和验证 3.3.3：
+3.3.4 新增 `priority="RESEARCH"` 独立推演官分水岭哨兵的全生命周期焦点隔离与双向代码级权限护栏（创建/删改/触发 `RESEARCH` Hook 绝不污染主交易员 `lastActiveSession` 与 `resolveTargetSessionId` 路由，支持 `270m` `4h` 换线研报窗口与按 `priority` 精准列表过滤），并完整包含 3.3.3 实时订单流微观结构引擎 `MicrostructureEngine`（Stoikov 微观价、OFI、CVD/多空吸收识别、VPIN 毒性流、1h/4h VWAP 与成交密集区，含跨断流 61s 新世代 `epoch*` 与滚动 5m 指标无歧义对齐）、`market_chart` 有记忆迟滞机械状态摘要 `regime`（`trending / ranging / transition`、ADX14、CHOP14、NATR%14 与 `box24`）、`trade_plan` 五大量化执行原语（`SMART_GTX` 动态贴盘追价、`entryZone` 区间梯队单、`trigger + entryBand` 双向防误触扫低收回/突破均价带、`cancelIf` 毫秒级本币与跨币撤单护栏、`toxicityShield` VPIN 瀑布暂撤避险）、`hook_manage` 按 `planId` 1:1 专属驻留管单 Subagent 并发直投与 `episode` 亚秒级密封事件时间证据链（隔离标记价与真实成交价、进区前旧吸收不沿用、撤销不复活），以及工作区脱敏运行策略镜像；完整包含 3.2.10–3.2.14 实盘多笔分片成交/`avgPrice="0.00000"` 回查对账、`CLOSED` 迟到回执盈亏修正、`Decimal` 精确费率累加与 HTTP/2 流控扩容。以下命令用于本地构建和验证 3.3.4：
 
 - **Bark 手机推送与故障隔离**：支持粘贴裸设备密钥、官方/局域网自建地址或 `curl` 示例；分片成交 2.5 秒合并推送、平仓结清精确计算 USDT/USDC 净盈亏，5xx 单次重试、超时或失败绝不阻塞实盘交易与保护单，界面与日志全程脱敏设备密钥。
 - **原生 HTTP/2 多路复用与网络自愈**：`H2FetchPool` 单飞 ALPN 建连复用单条 TLS 连接并内置 25 秒 H2 PING 保活（支持 `NODE_USE_ENV_PROXY` 代理旁路与非 H2 回退）；严格遵守零字节安全重试边界（仅握手前断连与 `REFUSED_STREAM` 自动自愈，已发出 POST 绝不盲目重发，响应体半截断流必抛 `ECONNRESET`）；`trade_plan(status)` 遇瞬时网络抖动单次重读自愈（限流或权限错误不重试）。
@@ -158,9 +158,9 @@ dsh plugin --profile desktop add github:roomfull/dsh-crypto-assistant
 npm ci
 node --import tsx scripts/rate-regression.mjs  # 本地模拟请求量回归，不连接交易所
 npm run check        # 依次执行 TypeScript 类型检查、离线单测、前后台构建与隔离环境冒烟测试
-npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.3.3.tgz
+npm run pack:plugin  # 完整检查并在 dist/ 下生成离线安装包 dsh-crypto-assistant-3.3.4.tgz
 # 退出 DeepSeek Harness 后安装本地构建
-dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.3.3.tgz" --offline --ignore-scripts
+dsh plugin --profile desktop add "$PWD/dist/dsh-crypto-assistant-3.3.4.tgz" --offline --ignore-scripts
 ```
 
 如已安装 Playwright，可用 `node scripts/check-hook-panel.cjs` 离线检查提醒页。可选环境变量 `CHROME_BIN` 指定浏览器路径，`HOOK_PREVIEW_DIR` 指定已有截图目录。

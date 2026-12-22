@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Store } from './store'
 import { addColumns, migrateSchema } from './schema'
@@ -872,6 +873,8 @@ export class HookEngine {
   private readonly bootstrapTimers = new Map<string, NodeJS.Timeout>()
   private readonly lastEmptySignalWatchdogAt = new Map<string, number>()
   private readonly lastCheckedDirectiveStat = new Map<string, string>()
+  private scheduleStoragePathOverride: string | null | undefined = undefined
+  private cachedScheduledResearchSids: { sig: string; sids: string[] } = { sig: '', sids: [] }
   private stopped = false
   private ticking = false
   private activePins = new Map<string, string>()
@@ -1869,12 +1872,176 @@ export class HookEngine {
     }
   }
 
+  setScheduleStoragePath(path: string | null | undefined): void {
+    this.scheduleStoragePathOverride = path
+    this.cachedScheduledResearchSids = { sig: '', sids: [] }
+  }
+
+  private readScheduledResearchSessions(): string[] {
+    if (this.scheduleStoragePathOverride === null) return []
+    const schedPath =
+      typeof this.scheduleStoragePathOverride === 'string'
+        ? this.scheduleStoragePathOverride
+        : join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'storages', 'schedule.json')
+    try {
+      const st = statSync(schedPath)
+      const sig = `${schedPath}:${st.mtimeMs}:${st.size}`
+      if (this.cachedScheduledResearchSids.sig === sig) {
+        return this.cachedScheduledResearchSids.sids
+      }
+      const parsed = JSON.parse(readFileSync(schedPath, 'utf8'))
+      const tasks = parsed?.tables?.tasks
+      const sids = new Set<string>()
+      const nonTradingScheduleRe =
+        /market-outlook|publish_outlook|align_flows|quant-intel|市场走势推演|市场推演官|全局战略研报|全景(?:情报|市场研究)|quant-review|独立复盘/i
+      if (tasks && typeof tasks === 'object') {
+        for (const task of Object.values(tasks) as any[]) {
+          if (!task || typeof task !== 'object') continue
+          if (String(task.status || '').trim().toLowerCase() === 'paused') continue
+          const rec = task.record
+          const text = `${String(rec?.title || '')}\n${String(rec?.prompt || '')}`
+          if (!nonTradingScheduleRe.test(text)) continue
+          const targetSid = String(task.target?.sessionId || '').trim()
+          const lastDeliveredSid = String(task.lastDelivery?.targetSessionId || '').trim()
+          if (targetSid) sids.add(targetSid)
+          if (lastDeliveredSid) sids.add(lastDeliveredSid)
+        }
+      }
+      const list = [...sids]
+      this.cachedScheduledResearchSids = { sig, sids: list }
+      return list
+    } catch {
+      return []
+    }
+  }
+
+  private rememberResearchSession(sessionId?: string | null): void {
+    const sid = String(sessionId || '').trim()
+    if (!sid) return
+    try {
+      const existing = this.store.get<string[]>('researchOnlySessions', [])
+      const list = Array.isArray(existing) ? existing.map((x) => String(x || '').trim()).filter(Boolean) : []
+      if (!list.includes(sid)) {
+        const next = [...list.slice(-49), sid]
+        this.store.set('researchOnlySessions', next)
+      }
+    } catch {}
+  }
+
+  private collectResearchOnlySessions(): Set<string> {
+    const out = new Set<string>()
+    try {
+      const candidates = new Set<string>()
+      const researchRows = this.store.db
+        .prepare(`SELECT DISTINCT session_id FROM quant_hooks WHERE priority='RESEARCH' AND session_id != ''`)
+        .all() as { session_id?: string }[]
+      for (const r of researchRows) {
+        const sid = String(r.session_id || '').trim()
+        if (sid) candidates.add(sid)
+      }
+      const remembered = this.store.get<string[]>('researchOnlySessions', [])
+      if (Array.isArray(remembered)) {
+        for (const s of remembered) {
+          const sid = String(s || '').trim()
+          if (sid) candidates.add(sid)
+        }
+      }
+      for (const sid of this.readScheduledResearchSessions()) {
+        if (sid) candidates.add(sid)
+      }
+      const titleRe = /市场走势推演|市场推演官|全局战略研报|全景(?:情报|市场研究)|独立复盘/i
+      const agentsMap = this.hostCtx?.get?.('agents')
+      if (agentsMap && typeof agentsMap.entries === 'function') {
+        for (const [k, ag] of agentsMap.entries()) {
+          const sid = String(ag?.session?.id ?? ag?.id ?? k ?? '').trim()
+          const title = String(ag?.session?.title ?? ag?.title ?? '').trim()
+          if (sid && title && titleRe.test(title)) candidates.add(sid)
+        }
+      }
+      const sessionsMap = this.hostCtx?.get?.('sessions')
+      if (sessionsMap && typeof sessionsMap.entries === 'function') {
+        for (const [k, sess] of sessionsMap.entries()) {
+          const sid = String(sess?.id ?? k ?? '').trim()
+          const title = String(sess?.title ?? '').trim()
+          if (sid && title && titleRe.test(title)) candidates.add(sid)
+        }
+      }
+      if (candidates.size === 0) return out
+      const nonResearchHooks = this.store.db
+        .prepare(`SELECT DISTINCT session_id FROM quant_hooks WHERE priority != 'RESEARCH' AND session_id != ''`)
+        .all() as { session_id?: string }[]
+      const planRows = this.store.db
+        .prepare(`SELECT DISTINCT session_id FROM quant_plans WHERE session_id != ''`)
+        .all() as { session_id?: string }[]
+      const ctx = this.currentEnvContext()
+      const tradingSids = new Set<string>(
+        [
+          ...nonResearchHooks.map((r) => String(r.session_id || '').trim()),
+          ...planRows.map((r) => String(r.session_id || '').trim()),
+          this.store.get<string>(`lastActiveSession:${ctx.env}:${ctx.accountKey}`, '').trim(),
+          this.store.get<string>('lastActiveSession:any', '').trim(),
+        ].filter(Boolean),
+      )
+      for (const sid of candidates) {
+        if (sid && !tradingSids.has(sid)) out.add(sid)
+      }
+    } catch {}
+    return out
+  }
+
+  isResearchOnlySession(sessionId?: string | null): boolean {
+    const sid = String(sessionId || '').trim()
+    if (!sid) return false
+    return this.collectResearchOnlySessions().has(sid)
+  }
+
+  private isTradingSession(sessionId?: string | null, env?: string, accountKey?: string): boolean {
+    const sid = String(sessionId || '').trim()
+    if (!sid) return false
+    const ctx = env && accountKey ? { env, accountKey } : this.currentEnvContext()
+    if (
+      sid === this.store.get<string>(`lastActiveSession:${ctx.env}:${ctx.accountKey}`, '').trim() ||
+      sid === this.store.get<string>('lastActiveSession:any', '').trim()
+    ) {
+      return true
+    }
+    try {
+      const hasPlan = this.store.db
+        .prepare(`SELECT 1 FROM quant_plans WHERE session_id=? LIMIT 1`)
+        .get(sid)
+      if (hasPlan) return true
+      const hasTradeHook = this.store.db
+        .prepare(`SELECT 1 FROM quant_hooks WHERE session_id=? AND priority != 'RESEARCH' LIMIT 1`)
+        .get(sid)
+      if (hasTradeHook) return true
+    } catch {}
+    return false
+  }
+
   async manage(v: Dict, sessionFromAgent?: string, callerAgent?: any): Promise<any> {
     const action = String(v.action || 'list').trim()
     // Authenticate caller strictly from trusted host session/agent; NEVER let untrusted `v.sessionId` spoof identity!
     const trustedHostSession = String(sessionFromAgent ?? callerAgent?.session?.id ?? callerAgent?.id ?? '').trim()
+    const isAgentCall = Boolean(trustedHostSession)
     const caller = this.resolveCallerIdentity(trustedHostSession || String(v.sessionId || '').trim(), callerAgent)
-    if (!['list', 'get', 'dry_run'].includes(action)) {
+    const reqPriorityUpper = String(v.priority || '').trim().toUpperCase()
+    const existingTargetHook = ['pause', 'resume', 'remove'].includes(action)
+      ? this.getHook(String(v.id || ''))
+      : null
+    const callerTitle = String(callerAgent?.session?.title ?? callerAgent?.title ?? '').trim()
+    const hasResearchTitleOrPrompt =
+      isAgentCall &&
+      !this.isTradingSession(caller.rootSessionId) &&
+      (/市场走势推演|市场推演官|全局战略研报|全景(?:情报|市场研究)|独立复盘/i.test(callerTitle) ||
+        (action === 'create' && /(?:market-outlook|publish_outlook|align_flows)/i.test(String(v.prompt || ''))))
+    if (isAgentCall && reqPriorityUpper === 'RESEARCH' && caller.rootSessionId && !this.isTradingSession(caller.rootSessionId)) {
+      this.rememberResearchSession(caller.rootSessionId)
+    }
+    const callerIsResearchOnly =
+      isAgentCall && (this.isResearchOnlySession(caller.rootSessionId) || hasResearchTitleOrPrompt)
+    const isResearchScopedAction =
+      reqPriorityUpper === 'RESEARCH' || existingTargetHook?.priority === 'RESEARCH' || callerIsResearchOnly
+    if (!['list', 'get', 'dry_run'].includes(action) && !isResearchScopedAction) {
       if (!caller.isSubagent && caller.rootSessionId) {
         this.noteActiveSession(caller.rootSessionId)
       } else if (caller.isSubagent && caller.rootSessionId && !this.store.get<string>('lastActiveSession:any', '')) {
@@ -1890,6 +2057,7 @@ export class HookEngine {
           accountKey,
           status: v.status ? String(v.status) : undefined,
           symbol: v.symbol ? String(v.symbol) : undefined,
+          priority: v.priority ? String(v.priority) : undefined,
           planId: v.planId !== undefined ? String(v.planId) : undefined,
         }),
         outboxPending: this.listOutbox({ status: 'pending', limit: 20 }).length,
@@ -1956,8 +2124,18 @@ export class HookEngine {
 
     if (action === 'create') {
       const { env, accountKey } = this.currentEnvContext()
+      if (callerIsResearchOnly && reqPriorityUpper !== 'RESEARCH') {
+        throw Error('权限拦截：独立推演官会话创建 Hook 必须显式指定 priority="RESEARCH"（严禁误创建交易哨兵）')
+      }
       const kind = String(v.kind || 'price') as HookKind
       check(['order', 'price', 'indicator', 'dsl'].includes(kind), 'kind 须为 order / price / indicator / dsl')
+      if (reqPriorityUpper === 'RESEARCH') {
+        check(kind !== 'order', 'RESEARCH 类型 Hook 仅供推演官监控全局行情分水岭，不支持 order 订单事件')
+        check(
+          !String(v.planId ?? '').trim() && !caller.boundPlan,
+          '权限拦截：RESEARCH 类型 Hook 严禁绑定在途交易计划 planId',
+        )
+      }
       const sym = String(v.symbol || 'BTCUSDT').trim().toUpperCase()
       if (caller.boundPlan) {
         check(
@@ -2138,8 +2316,33 @@ export class HookEngine {
     }
 
     if (action === 'pause' || action === 'resume' || action === 'remove') {
-      const h = this.getHook(String(v.id || ''))
+      const h = existingTargetHook ?? this.getHook(String(v.id || ''))
       check(h, '未找到指定 Hook')
+      if (isAgentCall) {
+        if (callerIsResearchOnly && h.priority !== 'RESEARCH') {
+          throw Error(
+            `权限拦截：独立推演官会话仅允许管理 priority="RESEARCH" 分水岭哨兵（拒绝操作 ${h.priority} 哨兵 ${h.id}）`,
+          )
+        }
+        if (h.priority === 'RESEARCH') {
+          if (caller.boundPlan) {
+            throw Error(`权限拦截：专属管单子代理禁止操作独立推演官 RESEARCH 哨兵 (${h.id})`)
+          }
+          const archivedRaw = this.hostCtx?.get?.('workspaceRegistry')?.archivedSessionIds
+          const archived = new Set<string>(Array.isArray(archivedRaw) ? archivedRaw.map(String).filter(Boolean) : [])
+          const ownerLive = Boolean(h.sessionId && !archived.has(h.sessionId))
+          if (
+            ownerLive &&
+            caller.rootSessionId &&
+            caller.rootSessionId !== h.sessionId &&
+            this.isTradingSession(caller.rootSessionId, h.env, h.accountKey)
+          ) {
+            throw Error(
+              `权限拦截：Hook ${h.id} 为独立推演官专属 RESEARCH 分水岭哨兵，主交易员请传 priority="SIGNAL" 过滤并仅操作交易哨兵`,
+            )
+          }
+        }
+      }
       if (caller.boundPlan) {
         check(
           h.symbol === caller.boundPlan.symbol,
@@ -2193,7 +2396,15 @@ export class HookEngine {
   }
 
   listHooks(
-    filter: { env?: string; accountKey?: string; status?: string; symbol?: string; planId?: string; limit?: number } = {},
+    filter: {
+      env?: string
+      accountKey?: string
+      status?: string
+      symbol?: string
+      priority?: string
+      planId?: string
+      limit?: number
+    } = {},
   ): QuantHookRecord[] {
     const clauses: string[] = []
     const params: any[] = []
@@ -2214,6 +2425,10 @@ export class HookEngine {
     if (filter.symbol) {
       clauses.push('symbol=?')
       params.push(filter.symbol.trim().toUpperCase())
+    }
+    if (filter.priority) {
+      clauses.push('priority=?')
+      params.push(filter.priority.trim().toUpperCase())
     }
     if (filter.planId !== undefined) {
       clauses.push('plan_id=?')
@@ -2523,8 +2738,8 @@ export class HookEngine {
   noteActiveSession(sessionId?: string, env?: 'paper' | 'live', accountKey?: string) {
     const sid = String(sessionId || '').trim()
     if (!sid) return
-    // Defense-in-depth: never let a plan Subagent childSessionId overwrite the Lead on-duty session!
-    if (this.plans?.getPlanByManagerSession?.(sid)) return
+    // Defense-in-depth: never let a plan Subagent childSessionId or a dedicated RESEARCH strategist session overwrite Lead!
+    if (this.plans?.getPlanByManagerSession?.(sid) || this.isResearchOnlySession(sid)) return
     const ctx = env && accountKey ? { env, accountKey } : this.currentEnvContext()
     this.store.set(`lastActiveSession:${ctx.env}:${ctx.accountKey}`, sid)
     this.store.set('lastActiveSession:any', sid)
@@ -2537,8 +2752,8 @@ export class HookEngine {
           .run(sid, ctx.env, ctx.accountKey).changes ?? 0,
       )
 
-      // Shift handoff: when a live (non-archived) Lead session comes on duty, take over ONLY running `active` hooks
-      // (leaving historical `paused` hooks untouched!), active trade plans, and fresh `pending` or high-priority
+      // Shift handoff: when a live (non-archived) Lead session comes on duty, take over ONLY running `active` non-RESEARCH hooks
+      // (leaving historical `paused` hooks and strategist `RESEARCH` hooks untouched!), active trade plans, and fresh `pending` or high-priority
       // (`CRITICAL` / `TRADE`) `paused_archived` wakeups — never resurrecting stale archived `SIGNAL` / `RESEARCH` rows!
       const archivedRaw = this.hostCtx?.get?.('workspaceRegistry')?.archivedSessionIds
       const archived = new Set<string>(Array.isArray(archivedRaw) ? archivedRaw.map(String).filter(Boolean) : [])
@@ -2547,7 +2762,7 @@ export class HookEngine {
         const updHooks = this.store.db.prepare(
           `UPDATE quant_hooks
            SET session_id=?, updated_at=?
-           WHERE env=? AND account_key=? AND session_id=? AND status='active'`,
+           WHERE env=? AND account_key=? AND session_id=? AND status='active' AND priority != 'RESEARCH'`,
         )
         const updOutbox = this.store.db.prepare(
           `UPDATE hook_outbox
@@ -2577,7 +2792,9 @@ export class HookEngine {
   resolveTargetSessionId(env: 'paper' | 'live', accountKey: string, explicitSessionId?: string): string {
     const archivedRaw = this.hostCtx?.get?.('workspaceRegistry')?.archivedSessionIds
     const archived = new Set<string>(Array.isArray(archivedRaw) ? archivedRaw.map(String) : [])
-    const isUsable = (s?: string | null): s is string => Boolean(s && s.trim() && !archived.has(s.trim()))
+    const researchOnly = this.collectResearchOnlySessions()
+    const isUsable = (s?: string | null): s is string =>
+      Boolean(s && s.trim() && !archived.has(s.trim()) && !researchOnly.has(s.trim()))
 
     if (isUsable(explicitSessionId)) return explicitSessionId.trim()
 
@@ -2598,7 +2815,7 @@ export class HookEngine {
       const activeHookRows = this.store.db
         .prepare(
           `SELECT session_id FROM quant_hooks
-           WHERE env=? AND account_key=? AND session_id != '' AND status='active'
+           WHERE env=? AND account_key=? AND session_id != '' AND status='active' AND priority != 'RESEARCH'
            ORDER BY updated_at DESC LIMIT 10`,
         )
         .all(env, accountKey) as { session_id?: string }[]
@@ -2627,7 +2844,7 @@ export class HookEngine {
       const recentHookRows = this.store.db
         .prepare(
           `SELECT session_id FROM quant_hooks
-           WHERE env=? AND account_key=? AND session_id != ''
+           WHERE env=? AND account_key=? AND session_id != '' AND priority != 'RESEARCH'
            ORDER BY updated_at DESC LIMIT 10`,
         )
         .all(env, accountKey) as { session_id?: string }[]
@@ -3263,7 +3480,7 @@ export class HookEngine {
       const eligibleFirstWake = runSwitched
         ? until > 0
           ? now < until
-          : at > 0 && now - at <= 90 * 60_000
+          : at > 0 && now - at <= 270 * 60_000
         : at > 0 && now - at <= 10 * 60_000
       if (eligibleFirstWake) {
         reasons.push(
