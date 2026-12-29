@@ -20,7 +20,10 @@ const tools: Record<string, [string, string]> = {
     '查看 K 线及已收盘指标、支撑压力与机械状态摘要 regime（有记忆迟滞状态 trending/ranging/transition、ADX14/+DI/-DI、CHOP14 震荡指数、NATR%14、ATR 止损缓冲参考及前 24 根固定基准箱体分位 box24）。使用完整代码 BTCUSDT；默认返回完整历史 K 线，传 tailLimit（如 24）可仅截取最近 N 根 K 线明细（指标、regime 与支撑压力仍按全量历史计算）。',
     'market symbol interval mark tailLimit',
   ],
-  market_derivatives: ['永续资金费、持仓量、基差和多空比。', 'symbol'],
+  market_derivatives: [
+    '永续资金费、持仓量、基差和多空比。period 可选 5m/15m/30m/1h/2h/4h/6h/12h/1d（默认 5m），limit 默认 24（范围 4..96）。',
+    'symbol period limit',
+  ],
   market_scanner: [
     '扫描市场，sort 为 p1/p5/p15 涨跌幅、v1/v5/v15 放量倍数、oiChange 或 volume，asc 升序。',
     'market sort asc minVolume q quote',

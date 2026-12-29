@@ -474,6 +474,7 @@ export class Assistant {
     this.plans.onWakeNotice = (notice) => this.hooks.enqueuePlanNotice(notice)
     this.plans.onPlanTerminal = (plan) => this.hooks.handlePlanTerminal(plan)
     this.plans.onPlanLifecycleBootstrap = (plan, phase) => this.hooks.scheduleSubagentBootstrapCheck(plan.planId, phase)
+    this.plans.onPlanProtectionModified = (plan) => this.hooks.scheduleRunnerHookHealthCheck(plan.planId, 16_000)
     this.plans.onAlert = (text) => notify(text)
     this.plans.onPushEvent = (ev) => {
       try {

@@ -284,3 +284,35 @@ test('本地记录按时间和 ID 续页，同毫秒超过 300 条仍完整，�
   assert.ok(db.hasTaskHistory('b'))
   assert.equal(db.hasTaskHistory('c'), false)
 })
+test('衍生品接口支持可选 period 与整数化钳制 limit，未传参默认保持 5m×24', async (t) => {
+  const db = new Store(':memory:')
+  t.after(() => db.close())
+  const seenUrls: string[] = []
+  const feed = new Feeds(db, async (url) => {
+    seenUrls.push(url)
+    if (url.includes('/premiumIndex')) return { markPrice: '47000', lastFundingRate: '0.0001' }
+    if (url.includes('/openInterest?')) return { openInterest: '115000' }
+    if (url.includes('/ticker/price')) return { price: '47000' }
+    return []
+  })
+  t.mock.method(feed, 'start', async () => {})
+  t.mock.method(feed, 'stop', () => {})
+
+  const defOut = await feed.derivatives({ symbol: 'BTCUSDC' })
+  assert.equal(defOut.period, '5m')
+  assert.equal(defOut.limit, 24)
+  assert.ok(seenUrls.some((u) => u.includes('/futures/data/openInterestHist?symbol=BTCUSDC&period=5m&limit=24')))
+  assert.ok(seenUrls.some((u) => u.includes('/futures/data/topLongShortPositionRatio?symbol=BTCUSDC&period=5m&limit=24')))
+
+  seenUrls.length = 0
+  const customOut = await feed.derivatives({ symbol: 'BTCUSDT', period: '1h', limit: 25.9 })
+  assert.equal(customOut.period, '1h')
+  assert.equal(customOut.limit, 25)
+  assert.ok(seenUrls.some((u) => u.includes('/futures/data/openInterestHist?symbol=BTCUSDT&period=1h&limit=25')))
+
+  seenUrls.length = 0
+  const fallbackOut = await feed.derivatives({ symbol: 'ETHUSDT', period: 'invalid', limit: -5 })
+  assert.equal(fallbackOut.period, '5m')
+  assert.equal(fallbackOut.limit, 4)
+  assert.ok(seenUrls.some((u) => u.includes('/futures/data/openInterestHist?symbol=ETHUSDT&period=5m&limit=4')))
+})

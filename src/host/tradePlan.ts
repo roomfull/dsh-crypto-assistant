@@ -386,6 +386,7 @@ export class TradePlanManager {
   onWakeNotice?: (notice: PlanWakeNotice) => void
   onPlanTerminal?: (plan: TradePlanRecord) => void
   onPlanLifecycleBootstrap?: (plan: TradePlanRecord, phase: 'open' | 'protected') => void
+  onPlanProtectionModified?: (plan: TradePlanRecord) => void
   onAlert?: (text: string) => void
   onPushEvent?: (ev: PlanPushEvent) => void
 
@@ -8360,6 +8361,9 @@ export class TradePlanManager {
             })
           } catch {}
         }
+        try {
+          this.onPlanProtectionModified?.({ ...updatedPlan })
+        } catch {}
         return updatedPlan
       })
     })

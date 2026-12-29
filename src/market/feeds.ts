@@ -1159,6 +1159,13 @@ export class Feeds {
   async derivatives(v: Dict) {
     const pair = symbol(v.symbol)
     const s = encodeURIComponent(pair)
+    const validPeriods = new Set(['5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d'])
+    const rawPeriod = String(v.period ?? '').trim()
+    const period = validPeriods.has(rawPeriod) ? rawPeriod : '5m'
+    const rawLimit = Number(v.limit)
+    const limit = Number.isFinite(rawLimit) && v.limit !== undefined && v.limit !== ''
+      ? Math.min(96, Math.max(4, Math.trunc(rawLimit)))
+      : 24
     void this.start('um')
     const paths: Dict = {
       premium: '/fapi/v1/premiumIndex',
@@ -1172,7 +1179,7 @@ export class Feeds {
       future: '/fapi/v1/ticker/price',
       spot: '/ticker/price',
     }
-    const data: Dict = { errors: {} }
+    const data: Dict = { errors: {}, period, limit }
     await Promise.all(
       Object.entries(paths).map(async ([k, p]) => {
         try {
@@ -1181,7 +1188,7 @@ export class Feeds {
               p +
               '?symbol=' +
               s +
-              (p.startsWith('/futures') ? '&period=5m&limit=12' : k === 'funding' ? '&limit=8' : ''),
+              (p.startsWith('/futures') ? `&period=${period}&limit=${limit}` : k === 'funding' ? '&limit=8' : ''),
             p.startsWith('/futures') || k === 'funding' ? 60000 : 12000,
           )
         } catch (e) {

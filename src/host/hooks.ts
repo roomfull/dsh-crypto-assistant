@@ -37,6 +37,13 @@ type IntelDirectiveBaseline = {
   run?: string
   id: string
   at: number
+  trigger?: string
+  outcome?: string | null
+  scenarioWeights?: {
+    bullish?: number
+    bearish?: number
+    range?: number
+  }
   marketState?: string
   directionalBias?: string
   entryPermission?: string
@@ -872,7 +879,9 @@ export class HookEngine {
   private readonly inFlightRowPromises = new Map<string, Promise<void>>()
   private readonly bootstrapTimers = new Map<string, NodeJS.Timeout>()
   private readonly lastEmptySignalWatchdogAt = new Map<string, number>()
+  private readonly lastRunnerHealthSweepAt = new Map<string, number>()
   private readonly lastCheckedDirectiveStat = new Map<string, string>()
+  private readonly lastCheckedOutboxStat = new Map<string, string>()
   private scheduleStoragePathOverride: string | null | undefined = undefined
   private cachedScheduledResearchSids: { sig: string; sids: string[] } = { sig: '', sids: [] }
   private stopped = false
@@ -1183,13 +1192,223 @@ export class HookEngine {
   private clearBootstrapTimersForPlan(planId: string): void {
     const pid = String(planId || '').trim()
     if (!pid) return
-    for (const key of [`${pid}:open`, `${pid}:protected`]) {
+    for (const key of [`${pid}:open`, `${pid}:protected`, `${pid}:runner`]) {
       const t = this.bootstrapTimers.get(key)
       if (t) {
         clearTimeout(t)
         this.bootstrapTimers.delete(key)
       }
     }
+  }
+
+  /**
+   * Pure AST check: detects whether an active `planId`-bound market/DSL hook can ONLY trigger
+   * beyond the plan's hard `stopLossPrice` (or hard `takeProfitPrice` when explicitly set > 0).
+   * Strictly excludes `kind === 'order'`, `any` (OR), `not`, `sequence`, `smc`, and non-price indicators (e.g. `rsi14 <= 30`).
+   */
+  isHookUnreachableBeyondProtection(hook: QuantHookRecord, plan: TradePlanRecord): string | null {
+    if (!hook.planId || hook.planId !== plan.planId || hook.kind === 'order') return null
+    if (plan.status !== 'PROTECTED') return null
+    const openExposure = Number(plan.filledQty || 0) - Number(plan.closedQty || 0)
+    if (!(openExposure > 1e-12)) return null
+
+    const sl = Number(plan.stopLossPrice)
+    const hasSl = Number.isFinite(sl) && sl > 0
+    const tp = plan.takeProfitPrice != null ? Number(plan.takeProfitPrice) : NaN
+    const hasTp = plan.takeProfitPrice != null && Number.isFinite(tp) && tp > 0
+    if (!hasSl && !hasTp) return null
+
+    let expr: HookExpr | null = null
+    try {
+      expr = this.specToExpr(hook.kind, hook.spec)
+    } catch {
+      return null
+    }
+    if (!expr || typeof expr !== 'object') return null
+
+    const PURE_PRICE_FIELDS = new Set([
+      'close',
+      'open',
+      'high',
+      'low',
+      'markPrice',
+      'lastPrice',
+      'bidPrice',
+      'askPrice',
+    ])
+
+    const extractPurePriceLeaf = (node: any): { op: string; val: number } | null => {
+      if (!node || typeof node !== 'object') return null
+      if (
+        node.any != null ||
+        node.not != null ||
+        node.all != null ||
+        node.sequence != null ||
+        node.smc != null
+      ) {
+        return null
+      }
+      const rawLeft = node.left ?? node.field
+      if (typeof rawLeft === 'string') {
+        if (!PURE_PRICE_FIELDS.has(rawLeft)) return null
+      } else if (rawLeft && typeof rawLeft === 'object' && typeof rawLeft.field === 'string') {
+        if (!PURE_PRICE_FIELDS.has(rawLeft.field)) return null
+        if (
+          (rawLeft.offset != null && rawLeft.offset !== 0) ||
+          (rawLeft.mul != null && rawLeft.mul !== 1) ||
+          (rawLeft.add != null && rawLeft.add !== 0)
+        ) {
+          return null
+        }
+      } else {
+        return null
+      }
+      const op = String(node.op || '').trim()
+      const rawRight = node.right ?? node.value
+      if (typeof rawRight !== 'number' || !Number.isFinite(rawRight) || rawRight <= 0) return null
+      return { op, val: rawRight }
+    }
+
+    const checkLeafUnreachable = (leaf: { op: string; val: number }): string | null => {
+      const isDownOp = leaf.op === 'lt' || leaf.op === 'lte' || leaf.op === 'cross_below'
+      const isUpOp = leaf.op === 'gt' || leaf.op === 'gte' || leaf.op === 'cross_above'
+      if (plan.side === 'LONG') {
+        if (hasSl && isDownOp && leaf.val <= sl) return 'expired:unreachable_beyond_stop_loss'
+        if (hasTp && isUpOp && leaf.val >= tp) return 'expired:unreachable_beyond_take_profit'
+      } else if (plan.side === 'SHORT') {
+        if (hasSl && isUpOp && leaf.val >= sl) return 'expired:unreachable_beyond_stop_loss'
+        if (hasTp && isDownOp && leaf.val <= tp) return 'expired:unreachable_beyond_take_profit'
+      }
+      return null
+    }
+
+    const e = expr as any
+    if (e.any != null || e.not != null || e.sequence != null || e.smc != null) return null
+    if (Array.isArray(e.all)) {
+      for (const child of e.all) {
+        const leaf = extractPurePriceLeaf(child)
+        if (leaf) {
+          const reason = checkLeafUnreachable(leaf)
+          if (reason) return reason
+        }
+      }
+      return null
+    }
+    const singleLeaf = extractPurePriceLeaf(e)
+    return singleLeaf ? checkLeafUnreachable(singleLeaf) : null
+  }
+
+  scheduleRunnerHookHealthCheck(planId: string, delayMs = 16_000): void {
+    const pid = String(planId || '').trim()
+    if (!pid || this.stopped) return
+    const key = `${pid}:runner`
+    const existing = this.bootstrapTimers.get(key)
+    if (existing) clearTimeout(existing)
+    const waitMs = Math.max(50, delayMs)
+    const timer = setTimeout(() => {
+      this.bootstrapTimers.delete(key)
+      this.pruneUnreachablePlanHooksAndBootstrapRunner(pid, Date.now())
+    }, waitMs)
+    timer.unref?.()
+    this.bootstrapTimers.set(key, timer)
+  }
+
+  /**
+   * Prunes unreachable dead hooks beyond `stopLossPrice` / `takeProfitPrice` for an open `PROTECTED` plan,
+   * and wakes the 1:1 Plan Subagent AT MOST ONCE per `(planId, stopLossPrice)` watermark when zero active
+   * bound hooks remain after a >=15s grace window.
+   */
+  pruneUnreachablePlanHooksAndBootstrapRunner(planId: string, now = Date.now()): boolean {
+    const pid = String(planId || '').trim()
+    if (!pid || this.stopped) return false
+    const plan = this.plans?.getPlan?.(pid)
+    if (!plan || plan.status !== 'PROTECTED') {
+      if (!plan || ['CLOSED', 'CANCELED', 'REJECTED'].includes(plan.status)) {
+        this.clearBootstrapTimersForPlan(pid)
+      }
+      return false
+    }
+    const openExposure = Number(plan.filledQty || 0) - Number(plan.closedQty || 0)
+    if (!(openExposure > 1e-12)) return false
+
+    const allEnvActive = this.listHooks({
+      env: plan.env,
+      accountKey: plan.accountKey,
+      status: 'active',
+    })
+    const boundHooks = allEnvActive.filter(
+      (h) => h.planId === pid || (h.kind === 'order' && String(h.spec?.planId || '').trim() === pid),
+    )
+
+    let prunedCount = 0
+    for (const h of boundHooks) {
+      const deadReason = this.isHookUnreachableBeyondProtection(h, plan)
+      if (!deadReason) continue
+      h.status = 'expired'
+      h.lastEvalDetail = deadReason
+      h.updatedAt = now
+      this.ensurePinForHook(h)
+      this.saveHook(h)
+      prunedCount++
+    }
+
+    const remainingBound = boundHooks.filter((h) => h.status === 'active')
+    if (remainingBound.length > 0) return false
+
+    if (this.risk.config.mode === 'manual' || this.risk.config.paused) return false
+    if (!this.hostCtx?.get?.('subagents')?.startActivation) return false
+    const curCtx = this.currentEnvContext()
+    if (plan.env !== curCtx.env || plan.accountKey !== curCtx.accountKey) return false
+    if (!(Number(plan.stopLossPrice) > 0) || plan.marketSnapshot?.protectionPending) return false
+
+    // >=15s grace window after plan creation / add fill / protection move to avoid colliding with in-progress turns
+    const lastMutAt = Math.max(plan.createdAt || 0, plan.lastProtectedAt || 0, plan.lastExposureAddAt || 0)
+    if (now - lastMutAt < 15_000) {
+      if (prunedCount > 0) {
+        this.scheduleRunnerHookHealthCheck(pid, Math.max(1000, 15_500 - (now - lastMutAt)))
+      }
+      return false
+    }
+
+    if (
+      this.subagents.isPlanSubagentRunning(pid) ||
+      this.isSessionBusy(plan.sessionId) ||
+      this.hasPendingOutboxForPlan(pid)
+    ) {
+      return false
+    }
+
+    // Strict persisted idempotency watermark lock: at most ONE auto-wakeup per (planId, stopLossPrice)
+    const slWatermarkKey = `runnerBootstrapSl:${pid}`
+    const slToken = String(plan.stopLossPrice)
+    if (this.store.get<string>(slWatermarkKey, '') === slToken) return false
+
+    const planRootSid = String(plan.sessionId || '').trim() || this.resolveTargetSessionId(plan.env, plan.accountKey)
+    if (!planRootSid && !plan.managerSessionId) return false
+
+    this.store.set(slWatermarkKey, slToken)
+    const remQtyStr = Number(openExposure.toFixed(8))
+    this.enqueueWakeup({
+      env: plan.env,
+      accountKey: plan.accountKey,
+      sessionId: planRootSid,
+      planId: pid,
+      priority: 'TRADE',
+      summary: `[尾仓盯盘补哨] ${plan.symbol} ${plan.side} 止损已位于 ${plan.stopLossPrice} 且当前无有效在途 TRADE 哨兵，请核验余仓 ${remQtyStr} 并按当前生效管单规范补齐在途跟进/证伪 TRADE Hook`,
+      detail: {
+        event: 'PLAN_RUNNER_HOOK_BOOTSTRAP',
+        planId: pid,
+        symbol: plan.symbol,
+        side: plan.side,
+        status: plan.status,
+        openQty: remQtyStr,
+        avgEntryPrice: plan.avgEntryPrice,
+        stopLossPrice: plan.stopLossPrice,
+        takeProfitPrice: plan.takeProfitPrice,
+        prunedDeadHooks: prunedCount,
+      },
+    })
+    return true
   }
 
   /**
@@ -3293,7 +3512,19 @@ export class HookEngine {
         }
 
         if (!cfg.paused) {
+          this.drainWorkspaceWakeupOutbox(now, env, accountKey)
           this.checkWorkspaceIntelDirective(now, env, accountKey)
+          const sweepKey = `${env}:${accountKey}`
+          const lastSweep = this.lastRunnerHealthSweepAt.get(sweepKey) ?? 0
+          if (now - lastSweep >= 30_000) {
+            this.lastRunnerHealthSweepAt.set(sweepKey, now)
+            const protectedPlans = (this.plans?.listPlans?.({ env, accountKey, activeOnly: true }) ?? []).filter(
+              (p) => p.status === 'PROTECTED',
+            )
+            for (const p of protectedPlans) {
+              this.pruneUnreachablePlanHooksAndBootstrapRunner(p.planId, now)
+            }
+          }
         }
       }
 
@@ -3301,6 +3532,308 @@ export class HookEngine {
     } finally {
       this.ticking = false
     }
+  }
+
+  /**
+   * Schema-free generic wakeup mailman: consumes `<workspacePath>/intel/.wakeup_outbox.jsonl` envelopes
+   * emitted by workspace tooling (`tools/intel_tool.py publish`), routing `lead`, `lead_if_exposed`, and
+   * directional `open_plans` wakeups without coupling the plugin to report schemas or prose regexes.
+   */
+  drainWorkspaceWakeupOutbox(now: number, env: 'paper' | 'live', accountKey: string): boolean {
+    const wsPath = String(this.risk.config.workspacePath || '').trim()
+    if (!wsPath || this.stopped) return false
+    const outboxPath = join(wsPath, 'intel', '.wakeup_outbox.jsonl')
+    let st: ReturnType<typeof statSync>
+    try {
+      st = statSync(outboxPath)
+    } catch {
+      return false
+    }
+    const cacheKey = `${env}:${accountKey}`
+    const statSig = `${outboxPath}:${st.ino}:${st.mtimeMs}:${st.size}`
+    if (this.lastCheckedOutboxStat.get(cacheKey) === statSig) return false
+    this.lastCheckedOutboxStat.set(cacheKey, statSig)
+
+    let rawText = ''
+    try {
+      rawText = readFileSync(outboxPath, 'utf8')
+    } catch {
+      return false
+    }
+    const lines = rawText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+    if (lines.length === 0) return false
+
+    const MAX_SEEN_OUTBOX_IDS = 1000
+    const seenIdsKey = `seenWakeupOutboxIds:${env}:${accountKey}`
+    const seenPlanIdsKey = `seenPlanWakeupOutboxIds:${env}:${accountKey}`
+    const seenIdsList = [...(this.store.get<string[]>(seenIdsKey, []) ?? [])]
+    const seenSet = new Set<string>(seenIdsList)
+    const seenPlanList = [...(this.store.get<string[]>(seenPlanIdsKey, []) ?? [])]
+    const seenPlanSet = new Set<string>(seenPlanList)
+    let dirtySeen = false
+    let dirtyPlanSeen = false
+    const markEventSeen = (id: string) => {
+      if (!seenSet.has(id)) {
+        seenSet.add(id)
+        seenIdsList.push(id)
+        dirtySeen = true
+      }
+    }
+    const markPlanEventSeen = (key: string) => {
+      if (!seenPlanSet.has(key)) {
+        seenPlanSet.add(key)
+        seenPlanList.push(key)
+        dirtyPlanSeen = true
+      }
+    }
+
+    // Frozen read-only legacy upgrade watermarks from v3.3.6 (never mutated once workspace_outbox is active)
+    const legacyLeadToken = this.store.get<string>(`lastSeenIntelReportId:${env}:${accountKey}`, '')
+    const legacyNotifiedReportId =
+      this.store.get<IntelDirectiveBaseline | null>(`lastIntelDirective:${env}:${accountKey}`, null)?.id ?? ''
+
+    const activePlans = this.plans?.listPlans?.({ env, accountKey, activeOnly: true }) ?? []
+    const openPlans: typeof activePlans = []
+    const openPositionSymsSet = new Set<string>()
+    const workingEntrySymsSet = new Set<string>()
+    for (const p of activePlans) {
+      const netOpen = Number(p.filledQty || 0) - Number(p.closedQty || 0)
+      if (netOpen > 1e-12) {
+        openPlans.push(p)
+        openPositionSymsSet.add(p.symbol)
+      }
+      if (
+        p.status === 'ARMED' ||
+        p.status === 'ENTRY_WORKING' ||
+        Number(p.entryBaseOpenQty || 0) > 1e-12
+      ) {
+        workingEntrySymsSet.add(p.symbol)
+      }
+    }
+    const rootSignalSymsSet = new Set<string>(
+      this.listHooks({ env, accountKey, status: 'active' })
+        .filter((x) => !x.planId && x.priority === 'SIGNAL')
+        .map((x) => x.symbol),
+    )
+    const openPositionSymbols = Array.from(openPositionSymsSet).sort()
+    const workingEntryPlanSymbols = Array.from(workingEntrySymsSet).sort()
+    const hasSubagentHost = Boolean(this.hostCtx?.get?.('subagents')?.startActivation)
+
+    let dispatched = false
+    let deferred = false
+
+    for (const line of lines) {
+      let envlp: any
+      try {
+        envlp = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (!envlp || typeof envlp !== 'object') continue
+      const envField = String(envlp.env || '').trim().toLowerCase()
+      if (envField && envField !== env) continue
+
+      const eventId = String(envlp.eventId || '').trim()
+      if (!eventId || seenSet.has(eventId)) continue
+
+      const expiresAt = Number(envlp.expiresAt || 0)
+      if (expiresAt > 0 && now >= expiresAt) {
+        markEventSeen(eventId)
+        continue
+      }
+
+      const target = String(envlp.target || '').trim()
+      const dedupeToken = String(envlp.dedupeToken || '').trim()
+      const rawPriority = String(envlp.priority || '').trim().toUpperCase()
+      const priority: HookPriority =
+        rawPriority === 'CRITICAL' ||
+        rawPriority === 'TRADE' ||
+        rawPriority === 'RESEARCH' ||
+        rawPriority === 'SIGNAL'
+          ? (rawPriority as HookPriority)
+          : target === 'open_plans'
+            ? 'TRADE'
+            : 'SIGNAL'
+      const summary = String(envlp.summary || '[工作区事件唤醒]').trim()
+      const payload: Dict =
+        envlp.payload && typeof envlp.payload === 'object' ? { ...(envlp.payload as Dict) } : {}
+      const reportIdFromPayload = String(payload.reportId || '').trim()
+      const alreadyDeliveredLeadLegacy = Boolean(
+        (dedupeToken && legacyLeadToken && dedupeToken === legacyLeadToken) ||
+          (reportIdFromPayload && legacyNotifiedReportId && reportIdFromPayload === legacyNotifiedReportId),
+      )
+
+      if (target === 'lead') {
+        if (alreadyDeliveredLeadLegacy) {
+          markEventSeen(eventId)
+          continue
+        }
+        const targetSid = this.resolveTargetSessionId(env, accountKey)
+        if (!targetSid) {
+          deferred = true
+          continue
+        }
+        this.enqueueWakeup({
+          env,
+          accountKey,
+          sessionId: targetSid,
+          planId: '',
+          priority,
+          summary,
+          detail: {
+            ...payload,
+            openPositionSymbols,
+            workingEntryPlanSymbols,
+          },
+        })
+        markEventSeen(eventId)
+        dispatched = true
+      } else if (target === 'lead_if_exposed') {
+        if (alreadyDeliveredLeadLegacy) {
+          markEventSeen(eventId)
+          continue
+        }
+        const matchedReasons: string[] = []
+        let isExposed = false
+        if (Array.isArray(envlp.exposureRules) && envlp.exposureRules.length > 0) {
+          for (const rule of envlp.exposureRules) {
+            if (!rule || typeof rule !== 'object') continue
+            const ruleSyms: string[] = Array.isArray(rule.symbols)
+              ? rule.symbols.map((s: any) => String(s || '').trim().toUpperCase()).filter(Boolean)
+              : []
+            const modes: string[] =
+              Array.isArray(rule.match) && rule.match.length > 0
+                ? rule.match.map((m: any) => String(m || '').trim())
+                : ['active_signals', 'working_entries', 'open_positions']
+            const hit = ruleSyms.some(
+              (s) =>
+                (modes.includes('active_signals') && rootSignalSymsSet.has(s)) ||
+                (modes.includes('working_entries') && workingEntrySymsSet.has(s)) ||
+                (modes.includes('open_positions') && openPositionSymsSet.has(s)),
+            )
+            if (hit) {
+              isExposed = true
+              const rStr = String(rule.reason || '').trim()
+              if (rStr) matchedReasons.push(rStr)
+            }
+          }
+        } else {
+          const fallbackSyms: string[] = Array.isArray(envlp.symbols)
+            ? envlp.symbols.map((s: any) => String(s || '').trim().toUpperCase()).filter(Boolean)
+            : []
+          isExposed = fallbackSyms.some(
+            (s) => rootSignalSymsSet.has(s) || workingEntrySymsSet.has(s) || openPositionSymsSet.has(s),
+          )
+        }
+
+        if (!isExposed) {
+          markEventSeen(eventId)
+          continue
+        }
+        const targetSid = this.resolveTargetSessionId(env, accountKey)
+        if (!targetSid) {
+          deferred = true
+          continue
+        }
+        this.enqueueWakeup({
+          env,
+          accountKey,
+          sessionId: targetSid,
+          planId: '',
+          priority,
+          summary,
+          detail: {
+            ...payload,
+            ...(matchedReasons.length > 0 ? { reasons: matchedReasons } : {}),
+            openPositionSymbols,
+            workingEntryPlanSymbols,
+          },
+        })
+        markEventSeen(eventId)
+        dispatched = true
+      } else if (target === 'open_plans') {
+        const filterSyms: string[] = Array.isArray(envlp.symbols)
+          ? envlp.symbols.map((s: any) => String(s || '').trim().toUpperCase()).filter(Boolean)
+          : []
+        const filterSides: string[] = Array.isArray(envlp.sides)
+          ? envlp.sides.map((s: any) => String(s || '').trim().toUpperCase()).filter(Boolean)
+          : []
+        const matchingPlans = openPlans.filter(
+          (p) =>
+            (filterSyms.length === 0 || filterSyms.includes(p.symbol)) &&
+            (filterSides.length === 0 || filterSides.includes(p.side)),
+        )
+        if (matchingPlans.length === 0) {
+          markEventSeen(eventId)
+          continue
+        }
+        if (!this.hostCtx) {
+          deferred = true
+          continue
+        }
+        if (!hasSubagentHost) {
+          markEventSeen(eventId)
+          continue
+        }
+        let planDeferred = false
+        for (const p of matchingPlans) {
+          const planEventKey = `${p.planId}::${eventId}`
+          if (seenPlanSet.has(planEventKey)) continue
+          const legacyPlanToken = this.store.get<string>(`lastPlanIntelSeen:${p.planId}`, '')
+          if (dedupeToken && legacyPlanToken && legacyPlanToken === dedupeToken) {
+            markPlanEventSeen(planEventKey)
+            continue
+          }
+          const planRootSid = String(p.sessionId || '').trim() || this.resolveTargetSessionId(env, accountKey)
+          if (!planRootSid && !p.managerSessionId) {
+            planDeferred = true
+            continue
+          }
+          const netOpenPos = Number(p.filledQty || 0) - Number(p.closedQty || 0)
+          this.enqueueWakeup({
+            env,
+            accountKey,
+            sessionId: planRootSid,
+            planId: p.planId,
+            priority,
+            summary,
+            detail: {
+              ...payload,
+              planId: p.planId,
+              symbol: p.symbol,
+              side: p.side,
+              openQty: Number(netOpenPos.toFixed(8)),
+              avgEntryPrice: p.avgEntryPrice,
+              stopLossPrice: p.stopLossPrice,
+              takeProfitPrice: p.takeProfitPrice,
+            },
+          })
+          markPlanEventSeen(planEventKey)
+          dispatched = true
+        }
+        if (planDeferred) {
+          deferred = true
+        } else {
+          markEventSeen(eventId)
+        }
+      } else {
+        markEventSeen(eventId)
+      }
+    }
+
+    if (dirtySeen) {
+      this.store.set(seenIdsKey, seenIdsList.slice(-MAX_SEEN_OUTBOX_IDS))
+    }
+    if (dirtyPlanSeen) {
+      this.store.set(seenPlanIdsKey, seenPlanList.slice(-MAX_SEEN_OUTBOX_IDS))
+    }
+    if (deferred) {
+      this.lastCheckedOutboxStat.delete(cacheKey)
+    }
+    return dispatched
   }
 
   /**
@@ -3320,7 +3853,7 @@ export class HookEngine {
       return false
     }
     const cacheKey = `${env}:${accountKey}`
-    const statSig = `${sidecarPath}:${st.mtimeMs}:${st.size}`
+    const statSig = `${sidecarPath}:${st.ino}:${st.mtimeMs}:${st.size}`
     if (this.lastCheckedDirectiveStat.get(cacheKey) === statSig) return false
     this.lastCheckedDirectiveStat.set(cacheKey, statSig)
 
@@ -3328,6 +3861,10 @@ export class HookEngine {
     try {
       rawObj = JSON.parse(readFileSync(sidecarPath, 'utf8'))
     } catch {
+      return false
+    }
+    if (String(rawObj?.wakeupManagedBy || '').trim() === 'workspace_outbox') {
+      // Zero-side-effect bypass: never touch `lastSeenIntelReportId` when wakeup policy is managed by workspace_outbox.
       return false
     }
     const run = String(rawObj?.run || '').trim()
@@ -3434,10 +3971,28 @@ export class HookEngine {
         ? rawObj.stanceDwellMinutes
         : undefined
 
+    const rawSw = rawObj?.scenarioWeights
+    const scenarioWeights =
+      rawSw && typeof rawSw === 'object'
+        ? {
+            ...(Number.isFinite(Number(rawSw.bullish)) ? { bullish: Number(rawSw.bullish) } : {}),
+            ...(Number.isFinite(Number(rawSw.bearish)) ? { bearish: Number(rawSw.bearish) } : {}),
+            ...(Number.isFinite(Number(rawSw.range)) ? { range: Number(rawSw.range) } : {}),
+          }
+        : undefined
+    const trigger = rawObj?.trigger ? String(rawObj.trigger).trim().toUpperCase() : undefined
+    const outcome =
+      rawObj?.outcome != null && String(rawObj.outcome).trim() !== ''
+        ? String(rawObj.outcome).trim().toUpperCase()
+        : null
+
     const nextBaseline: IntelDirectiveBaseline = {
       run,
       id: reportId,
       at,
+      trigger,
+      outcome,
+      ...(scenarioWeights ? { scenarioWeights } : {}),
       marketState,
       directionalBias,
       entryPermission,
@@ -3660,6 +4215,111 @@ export class HookEngine {
       }
     }
 
+    // Independent pre-early-return routing for open-position Plan Subagents (`PLAN_INTEL_DIRECTIVE_UPDATE`):
+    // Always compares against `rosterPrev` (never `rawNotifiedPrev`) and dedupes per `(planId, seenToken)`
+    // so `UPDATE_VIEW` target shifts or open-position `invalidZone` moves reach the 1:1 Plan Subagent even when
+    // Lead's `reasons.length === 0`, without ever double-firing on retries or subsequent unchanged reports!
+    let dispatchedPlanIntel = false
+    const hasSubagentHost = Boolean(this.hostCtx?.get?.('subagents')?.startActivation)
+    if (!runSwitched && rosterPrev && hasSubagentHost) {
+      for (const p of activePlans) {
+        const netOpenPos = Number(p.filledQty || 0) - Number(p.closedQty || 0)
+        if (!(netOpenPos > 1e-12)) continue
+        const planSeenKey = `lastPlanIntelSeen:${p.planId}`
+        if (this.store.get<string>(planSeenKey, '') === seenToken) continue
+        const prevPb = rosterPrev.playbooks?.[p.symbol]
+        const nextPb = nextBaseline.playbooks?.[p.symbol]
+        if (!prevPb || !nextPb) continue
+
+        const planShiftReasons: string[] = []
+        if (nextPb.thesisStatus === 'INVALIDATED' && prevPb.thesisStatus !== 'INVALIDATED') {
+          planShiftReasons.push(`${p.symbol} 研报主线证伪 (thesisStatus=INVALIDATED)`)
+        } else if (
+          nextPb.thesisStatus === 'WEAKENING' &&
+          prevPb.thesisStatus !== 'WEAKENING' &&
+          prevPb.thesisStatus !== 'INVALIDATED'
+        ) {
+          planShiftReasons.push(`${p.symbol} 研报动能转弱 (thesisStatus=WEAKENING)`)
+        }
+        if (prevPb.bias && nextPb.bias && prevPb.bias !== nextPb.bias) {
+          planShiftReasons.push(`${p.symbol} 研报方向切换 ${prevPb.bias} → ${nextPb.bias}`)
+        }
+        if (prevPb.newEntry === 'ALLOW' && (nextPb.newEntry === 'WAIT' || nextPb.newEntry === 'BLOCK')) {
+          planShiftReasons.push(`${p.symbol} 研报撤回开仓许可 (${prevPb.newEntry} → ${nextPb.newEntry})`)
+        } else if (
+          nextBaseline.outcome === 'WITHDRAW' &&
+          nextBaseline.trigger !== 'TARGET_HIT' &&
+          (rosterPrev.outcome !== 'WITHDRAW' || rosterPrev.trigger === 'TARGET_HIT') &&
+          (nextPb.newEntry === 'WAIT' || nextPb.newEntry === 'BLOCK')
+        ) {
+          planShiftReasons.push(
+            `${p.symbol} 研报转为非目标命中退潮型撤回许可 (trigger=${nextBaseline.trigger || 'UNKNOWN'}, outcome=WITHDRAW)`,
+          )
+        }
+        const prevInv = String(prevPb.invalidZone || '').trim()
+        const nextInv = String(nextPb.invalidZone || '').trim()
+        if (nextInv && prevInv !== nextInv) {
+          planShiftReasons.push(`${p.symbol} 研报认错防守线更新: ${nextInv}`)
+        }
+        const prevTgt = String(prevPb.targetZone || '').trim()
+        const nextTgt = String(nextPb.targetZone || '').trim()
+        if (nextTgt && prevTgt !== nextTgt) {
+          planShiftReasons.push(`${p.symbol} 研报目标路径更新: ${nextTgt}`)
+        }
+        const sideWeightKey = p.side === 'LONG' ? 'bullish' : 'bearish'
+        const prevSideW = rosterPrev.scenarioWeights?.[sideWeightKey]
+        const nextSideW = nextBaseline.scenarioWeights?.[sideWeightKey]
+        if (prevSideW != null && nextSideW != null) {
+          if (prevSideW >= 42 && nextSideW < 42) {
+            planShiftReasons.push(`同向主剧本权重跌破 42% (${prevSideW}% → ${nextSideW}%)`)
+          } else if (prevSideW >= 45 && nextSideW < 45) {
+            planShiftReasons.push(`同向主剧本权重跌破 45% (${prevSideW}% → ${nextSideW}%)`)
+          } else if (prevSideW >= 50 && nextSideW < 50) {
+            planShiftReasons.push(`同向主剧本权重跌破 50% (${prevSideW}% → ${nextSideW}%)`)
+          } else if (prevSideW - nextSideW >= 8) {
+            planShiftReasons.push(`同向主剧本权重显著回落 (${prevSideW}% → ${nextSideW}%)`)
+          }
+        }
+        if (planShiftReasons.length === 0) continue
+
+        const planRootSid = String(p.sessionId || '').trim() || this.resolveTargetSessionId(env, accountKey)
+        if (!planRootSid && !p.managerSessionId) continue
+
+        this.store.set(planSeenKey, seenToken)
+        this.enqueueWakeup({
+          env,
+          accountKey,
+          sessionId: planRootSid,
+          planId: p.planId,
+          priority: 'TRADE',
+          summary: `[持仓研报更新] ${p.symbol} ${p.side} · ${planShiftReasons[0]}`,
+          detail: {
+            event: 'PLAN_INTEL_DIRECTIVE_UPDATE',
+            reportId,
+            trigger: nextBaseline.trigger ?? null,
+            outcome: nextBaseline.outcome ?? null,
+            scenarioWeights: nextBaseline.scenarioWeights ?? null,
+            prevScenarioWeights: rosterPrev.scenarioWeights ?? null,
+            planId: p.planId,
+            symbol: p.symbol,
+            side: p.side,
+            openQty: Number(netOpenPos.toFixed(8)),
+            avgEntryPrice: p.avgEntryPrice,
+            stopLossPrice: p.stopLossPrice,
+            takeProfitPrice: p.takeProfitPrice,
+            directionalBias: nextBaseline.directionalBias,
+            stance: nextBaseline.stance,
+            confidence: nextBaseline.confidence,
+            verdict: nextBaseline.verdict,
+            reasons: planShiftReasons,
+            prevPlaybook: prevPb,
+            nextPlaybook: nextPb,
+          },
+        })
+        dispatchedPlanIntel = true
+      }
+    }
+
     if (reasons.length === 0) {
       // Always advance `seenBaselineKey` (roster memory) and `seenKey`, while keeping `storeKey` (`lastIntelDirective`)
       // anchored at the last notified numeric zone so cumulative <20bp drifts still wake Lead AND WATCH->AVOID->WATCH wakes on return!
@@ -3668,7 +4328,7 @@ export class HookEngine {
       if (!prev) {
         this.store.set(storeKey, nextBaseline)
       }
-      return false
+      return dispatchedPlanIntel
     }
 
     const targetSid = this.resolveTargetSessionId(env, accountKey)
